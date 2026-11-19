@@ -1,0 +1,36 @@
+{
+  "intentional_differences": {},
+  "unknown_evidence": {},
+  "manual_checks": {
+    "secret_values": {
+      "status": "remediation-pending", "owner": "", "evidence": "", "reference": "", "date": ""
+    },
+    "environment_protection_and_tag_policies": {
+      "status": "remediation-pending", "owner": "", "evidence": "", "reference": "", "date": ""
+    },
+    "branch_protection_and_rulesets": {
+      "status": "remediation-pending", "owner": "", "evidence": "", "reference": "", "date": ""
+    },
+    "permissions_and_teams": {
+      "status": "remediation-pending", "owner": "", "evidence": "", "reference": "", "date": ""
+    },
+    "webhooks_apps_and_deploy_keys": {
+      "status": "remediation-pending", "owner": "", "evidence": "", "reference": "", "date": ""
+    },
+    "workflows_and_runners": {
+      "status": "remediation-pending", "owner": "", "evidence": "", "reference": "", "date": ""
+    },
+    "lfs_security_and_metadata": {
+      "status": "remediation-pending", "owner": "", "evidence": "", "reference": "", "date": ""
+    },
+    "oidc_and_cloud_trust": {
+      "status": "remediation-pending", "owner": "", "evidence": "", "reference": "", "date": ""
+    },
+    "dependabot_and_codespaces_secrets": {
+      "status": "remediation-pending", "owner": "", "evidence": "", "reference": "", "date": ""
+    },
+    "organization_secret_and_variable_access": {
+      "status": "remediation-pending", "owner": "", "evidence": "", "reference": "", "date": ""
+    }
+  }
+}
