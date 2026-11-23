@@ -19,6 +19,7 @@ HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent / "scripts"
 BASH = "/bin/bash" if Path("/bin/bash").exists() else shutil.which("bash")
 REAL_GIT = shutil.which("git")
+EXAMPLE_BRANCHES = ("--main-branch", "main", "--maint-branch", "26A")
 HAS_LFS = subprocess.run(["git", "lfs", "version"], capture_output=True).returncode == 0
 BASE_ENV = {
     **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
@@ -140,13 +141,13 @@ class GitTestCase(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="lean-tests-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
 
-    def build(self, src, manifest=None, *extra, main=None, maint=None):
+    def build(self, src, manifest=None, *extra, main=None, maint=None, branches=EXAMPLE_BRANCHES):
         manifest = manifest or self.tmp / "manifest.json"
         return script("build-baseline.sh", "build", "--git-dir", src.path,
                       "--main-commit", main or src.rev("refs/heads/main"),
                       "--maint-commit", maint or src.rev("refs/heads/26A"),
                       "--approval", "CHG-1", "--operator", "tester",
-                      "--manifest", manifest, *extra)
+                      "--manifest", manifest, *branches, *extra)
 
     def publish(self, src, target, *extra, manifest=None, env=None, target_url=None):
         return script("publish-baseline.sh", "--manifest", manifest or self.tmp / "manifest.json",
@@ -209,7 +210,7 @@ class RankBlobsTests(GitTestCase):
 
 class BuildBaselineTests(GitTestCase):
     def inspect(self, src):
-        result = script("build-baseline.sh", "inspect", "--git-dir", src.path)
+        result = script("build-baseline.sh", "inspect", "--git-dir", src.path, *EXAMPLE_BRANCHES)
         values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
         return result, values
 
@@ -239,6 +240,18 @@ class BuildBaselineTests(GitTestCase):
                 self.assertIn("Source-Commit: " + src.rev("refs/heads/main"),
                               src.git("show", "-s", "--format=%B", main))
 
+    def test_explicit_nonconflicting_names_required_before_construction(self):
+        src = source_repo(self.tmp)
+        for command in ("inspect", "build"):
+            for args in [(), ("--base-branch", "trunk"), (*EXAMPLE_BRANCHES, "--base-branch", "trunk"),
+                         ("--base-branch", "a", "--development-branch", "a/b"),
+                         ("--base-branch", "a", "--development-branch", "a"),
+                         ("--base-branch", "", "--development-branch", "a")]:
+                with self.subTest(command=command, args=args):
+                    result = script("build-baseline.sh", command, "--git-dir", src.path, *args)
+                    self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertFalse(any(r.startswith("refs/migration/") for r in src.refs()))
+
     def test_drift_shallow_and_no_clobber(self):
         src = source_repo(self.tmp)
         drift = self.build(src, None, main=src.rev("refs/heads/26A"))
@@ -253,7 +266,7 @@ class BuildBaselineTests(GitTestCase):
         self.assertEqual((self.tmp / "manifest.json").read_text(), manifest)
         shallow = self.tmp / "shallow.git"
         run(["git", "clone", "-q", "--bare", "--depth", "1", f"file://{src.path}", shallow])
-        result = script("build-baseline.sh", "inspect", "--git-dir", shallow)
+        result = script("build-baseline.sh", "inspect", "--git-dir", shallow, *EXAMPLE_BRANCHES)
         self.assertEqual(result.returncode, 1)
         self.assertIn("shallow", result.stderr)
 
@@ -443,6 +456,35 @@ def two_hosts(source=None, target=None):
 
 
 class PublishApiTests(GitTestCase, MockGhMixin):
+    def test_mapped_branch_rule_block_then_review_publish_and_verify(self):
+        src = source_repo(self.tmp)
+        args = ("--base-branch", "BASE", "--development-branch", "dev/next",
+                "--main-ref", "refs/heads/main", "--maint-ref", "refs/heads/26A")
+        result = script("build-baseline.sh", "inspect", "--git-dir", src.path, *args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        built = self.build(src, branches=args)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        target = Repo(self.tmp / "target.git")
+        url = "https://tgt.example/org/lean.git"
+        record = repo_record("tgt.example", "org/lean", branch_rules={"dev/next": [{"type": "pull_request"}]})
+        env = self.mock_env({"hosts": {"tgt.example": {"repos": {"org/lean": record}}}})
+        env = self.mock_git({"transports": {url: f"file://{target.path}"}}, env)
+        def publish(*flags):
+            return self.publish(src, target, "--target-host", "tgt.example", "--target-repo",
+                                "org/lean", *flags, env=env, target_url=url)
+        blocked = publish("--apply")
+        self.assertEqual(blocked.returncode, 1, blocked.stderr)
+        self.assertIn("active branch rules", blocked.stderr)
+        self.assertFalse(target.refs())
+        self.assertTrue(any(c.get("route", "").endswith("dev%2Fnext") for c in self.calls()))
+        reviewed = publish("--rules-reviewed")
+        self.assertEqual(reviewed.returncode, 0, reviewed.stderr)
+        applied = publish("--rules-reviewed", "--apply")
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        self.assertEqual(set(target.refs()), {"refs/heads/BASE", "refs/heads/dev/next"})
+        result = self.verify(self.mirror(target), "--source-commits", self.source_commits(src))
+        self.assertEqual(result.returncode, 0, result.stdout)
+
     def run_checks(self, target_record, *extra, target_url="https://tgt.example/org/lean.git",
                    git_config=None):
         src = source_repo(self.tmp)
@@ -589,6 +631,21 @@ class LfsTests(GitTestCase):
         self.assertTrue((target.path / "lfs/objects" / oid[:2] / oid[2:4] / oid).exists())
         result = self.verify_lfs(src, target)
         self.assertEqual(result.returncode, 0, result.stdout)
+
+    def test_development_named_with_base_suffix_uploads_its_own_lfs_payload(self):
+        content = "development-only object\n"
+        _, pointer = lfs_pointer(content)
+        src, _ = self.lfs_source(maint_extra={"dev.bin": pointer})
+        store_lfs(src.path, content)
+        args = ("--base-branch", "trunk", "--development-branch", "dev/BASE",
+                "--main-ref", "refs/heads/main", "--maint-ref", "refs/heads/26A")
+        built = self.build(src, branches=args)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        target = Repo(self.tmp / "target.git")
+        result = self.publish(src, target, "--no-api-checks", "--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        verified = self.verify_lfs(src, target)
+        self.assertEqual(verified.returncode, 0, verified.stdout)
 
     def test_missing_target_object_fails(self):
         src, good = self.lfs_source()

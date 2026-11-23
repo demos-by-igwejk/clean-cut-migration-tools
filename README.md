@@ -1,0 +1,12 @@
+# Clean-cut migration tools
+
+Move development to a lean GitHub repository while keeping the source as the historical archive. The tools build a minimal new Git graph from two approved snapshots, publish only the approved target refs, and check content, ancestry, LFS, and configuration. Commit IDs change. Issues, PRs, secrets, and other GitHub metadata do not move with a Git push.
+
+| Choose your interface                                                 | Start a rehearsal                                                                                                           | Resume or hand off                                                           |
+| --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
+| [Manual operator playbook](gh-to-gh-propagation/OPERATOR-PLAYBOOK.md) | Open a new run and follow the staged Bash commands against an approved disposable target. No agent is required.             | Open the existing run directory and follow **Recovery and resume**.          |
+| [Agent-guided migration](.github/skills/clean-cut-migration/SKILL.md) | In this checkout, ask Copilot to rehearse a clean-cut migration. Supply the two branch names and approve each gated action. | Ask to resume the clean-cut migration and supply the existing run directory. |
+
+Both paths require explicit **base** (intended target default) and **development** branch names. Source refs can be mapped to differently named target branches. Start with the [prerequisite and publication-blocker checks](gh-to-gh-propagation/README.md#publication-blockers-check-before-construction), including destination rules inherited from the organization or enterprise. Both paths use the same local `journal.jsonl`, checkpoint and reports under `gh-to-gh-propagation/.migration-runs/<run-id>/`. Share their approved location, not credentials or secret values.
+
+See the [technical guide](gh-to-gh-propagation/README.md) for graph design, recovery and acceptance, the [scripts](gh-to-gh-propagation/scripts/) for implementation, and the [regression suite](gh-to-gh-propagation/tests/) for local fixtures. Local checks do not replace a rehearsal on the intended hosts before production cutover.

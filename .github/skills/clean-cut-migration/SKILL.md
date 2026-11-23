@@ -1,6 +1,6 @@
 ---
 name: clean-cut-migration
-description: Guide an operator through a clean-cut GitHub repository migration using the existing migration scripts. Use when asked to run, rehearse, resume, validate, or roll back a clean-cut migration that preserves an archive and creates lean main and maintenance baselines. Collect inputs, obtain phase approvals, execute commands, preserve evidence, and verify results. Not for choosing between migration architectures or starting a migration merely because a guide is being edited.
+description: Guide an operator through a clean-cut GitHub repository migration using the existing migration scripts. Use when asked to run, rehearse, resume, validate, or roll back a clean-cut migration that preserves an archive and creates lean base and development branches. Collect inputs, obtain phase approvals, execute commands, journal evidence, and verify results. Not for choosing between migration architectures or starting a migration merely because a guide is being edited.
 ---
 
 # Clean-cut migration operator
@@ -11,7 +11,7 @@ Act as the operator's interactive interface, not as an unattended migration serv
 
 Resolve the tooling repository root and read these resources before execution:
 
-- [Runbook](../../../gh-to-gh-propagation/README.md), especially sections 6-10, 14, and 15.
+- [Manual playbook](../../../gh-to-gh-propagation/OPERATOR-PLAYBOOK.md) for the shared procedure and journal, and [technical guide](../../../gh-to-gh-propagation/README.md), especially sections 4, 6-10, 14, and 15.
 - [Execution reference](references/execution.md): command patterns, exit-code handling, and recovery.
 - [Input template](templates/inputs.json) and [configuration-evidence template](templates/config-exceptions.json).
 - The relevant scripts' `--help` and implementation in [migration scripts](../../../gh-to-gh-propagation/scripts/). Use those scripts as the authoritative implementation; do not generate replacement migration logic or bypass a failing check.
@@ -39,6 +39,7 @@ For a new run, propose a unique UTC timestamp-based run ID and this default:
 gh-to-gh-propagation/.migration-runs/<run-id>/
   inputs.json
   state.json
+  journal.jsonl
   config-exceptions.json
   source-archive-backup.git/
   source-construction.git/
@@ -57,7 +58,7 @@ For a new run, create the approved unique run directory with restrictive permiss
 |---|---|
 | Identity and intent | Rehearsal/production, operator, change/approval reference, source host and `OWNER/REPO`, target host and `OWNER/REPO`. Never infer the host from the current `gh` login. |
 | Target preparation | Existing empty target or explicit permission to create one; intended visibility, default branch, owners, and access model. Creation defaults off; proposed visibility is private. |
-| Branches and content | Main branch defaults to `main`, maintenance branch to `26A`; they must differ. Source ref overrides are optional. Exact approved commits/trees are collected after inspection, not guessed. |
+| Branches and content | Require both target names explicitly: base (intended GitHub default) and development. Do not infer either. Optional full source refs can differ from target names. Use the playbook's shared input reader for v2 and recorded v1 runs. Collect approved commits/trees after inspection. |
 | Platform and identity | Supported source/target REST API versions, commit author/committer identity, whether signing is required, and a signing-key reference if needed. Script API defaults are `2026-03-10`, not proof either host supports them. |
 | Acceptance | Agreed size metric and threshold, source freeze/window and accountable owner, backup destination/readability evidence, CI/build/deployment checks, rollback owner, and evidence of a hosted rehearsal before production. |
 | Completion | Whether source archival is intended (default false). This preference is not archival approval. |
@@ -68,11 +69,15 @@ Maintain `state.json` after each phase with schema `clean-cut-migration-state/v1
 
 Use phase statuses `pending`, `in_progress`, `blocked`, and `done`. Preserve prior results with numbered attempt logs/reports; do not overwrite manifests or earlier verification reports. Inputs and state files are not approval tokens. A resumed session must recheck live state and obtain current approval for its next remote mutation.
 
+From intake onward, use the playbook's `journal.py` helper for every phase: intent before actions, then outcome, exit status and evidence; record approvals, decisions, failures, retries, handoffs and rollback. Use the same journal/checkpoint as a manual operator. If journaling fails, stop and reconcile any action already attempted. Never write secrets, raw payloads or transcripts to the journal.
+
 ## Guided execution
 
 ### 1. Discover and preflight
 
 Validate prerequisites and access using the execution reference. Inspect both canonical repository identities and source branches read-only. Same `OWNER/REPO` on different hosts is valid; the same resolved repository is not. A 404 is not proof a repository is absent rather than inaccessible.
+
+Walk the [publication blocker checklist](../../../gh-to-gh-propagation/README.md#publication-blockers-check-before-construction) before building: review intended destination policies before creation and both branches' effective constraints on the actual empty target. At **any** blocker, journal the observation and mark the phase blocked. Explain the cause, impact and compliant options (including stopping), ask the operator to choose, and record owner, decision and approval reference. Guide or execute only the chosen, specifically approved in-scope steps; wait for policy-owner changes and evidence. Re-run the failed check and any invalidated gates, record the result and continue from the verified checkpoint. An acknowledgement alone never clears a blocker.
 
 Check source and target host/version support, local space for two full mirrors and LFS, source freeze arrangements, and rehearsal evidence for production. Run the existing local regression suite before a new execution; record skips rather than claiming coverage that did not run. Do not start a hosted migration solely to validate this skill.
 

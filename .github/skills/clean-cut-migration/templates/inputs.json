@@ -1,5 +1,5 @@
 {
-  "schema": "clean-cut-migration-inputs/v1",
+  "schema": "clean-cut-migration-inputs/v2",
   "mode": "rehearsal",
   "source": {
     "host": "",
@@ -12,10 +12,10 @@
     "visibility": "private"
   },
   "branches": {
-    "main": "main",
-    "maintenance": "26A",
-    "source_main_ref": "",
-    "source_maintenance_ref": ""
+    "base": "",
+    "development": "",
+    "source_base_ref": "",
+    "source_development_ref": ""
   },
   "api_versions": {
     "source": "2026-03-10",

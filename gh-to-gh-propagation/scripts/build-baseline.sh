@@ -5,17 +5,17 @@ set -Eeuo pipefail
 usage() {
   cat <<'USAGE'
 Usage:
-  build-baseline.sh inspect --git-dir DIR [branch options]
-  build-baseline.sh build --git-dir DIR --main-commit OID --maint-commit OID \
-    --approval REF --operator NAME --manifest FILE [branch options] \
+  build-baseline.sh inspect --git-dir DIR --base-branch NAME --development-branch NAME [source ref options]
+  build-baseline.sh build --git-dir DIR --base-branch NAME --development-branch NAME \
+    --main-commit OID --maint-commit OID --approval REF --operator NAME --manifest FILE [source ref options] \
     [--main-tree TREE] [--maint-tree TREE] [--base-tree TREE] \
     [--sign | --signing-key KEY] [--ref-prefix refs/migration]
 
-Branch options (defaults shown):
-  --main-branch main      target branch name for the primary line
-  --maint-branch 26A      target branch name for the maintenance line
-  --main-ref REF          source ref (default refs/heads/<main-branch>)
-  --maint-ref REF         source ref (default refs/heads/<maint-branch>)
+Branch options (both target names required for inspect and build):
+  --base-branch NAME         target's intended default branch (alias: --main-branch)
+  --development-branch NAME  target's other retained line (alias: --maint-branch)
+  --main-ref REF             base source ref (default refs/heads/<base-branch>)
+  --maint-ref REF            development source ref (default refs/heads/<development-branch>)
 
 inspect is read-only. It prints KEY=VALUE lines: source commits/trees, merge bases,
 the tip relation, object format, and blob-size statistics for the selected trees.
@@ -44,8 +44,8 @@ case "$SUBCOMMAND" in
 esac
 
 GIT_DIR_ARG=""
-MAIN_BRANCH=main
-MAINT_BRANCH=26A
+MAIN_BRANCH=""
+MAINT_BRANCH=""
 MAIN_REF=""
 MAINT_REF=""
 MAIN_COMMIT_ARG=""
@@ -61,14 +61,20 @@ SIGNING_KEY=""
 REF_PREFIX=refs/migration
 while (($#)); do
   case "$1" in
-    --git-dir|--main-branch|--maint-branch|--main-ref|--maint-ref|--main-commit|\
+    --git-dir|--base-branch|--main-branch|--development-branch|--maint-branch|--main-ref|--maint-ref|--main-commit|\
     --maint-commit|--main-tree|--maint-tree|--base-tree|--approval|--operator|\
     --manifest|--signing-key|--ref-prefix)
       (($# >= 2)) || usage_error "$1 requires a value"
       case "$1" in
         --git-dir) GIT_DIR_ARG=$2 ;;
-        --main-branch) MAIN_BRANCH=$2 ;;
-        --maint-branch) MAINT_BRANCH=$2 ;;
+        --base-branch|--main-branch)
+          [[ -n "$2" && ( -z "$MAIN_BRANCH" || "$MAIN_BRANCH" == "$2" ) ]] ||
+            usage_error "empty or conflicting base branch"
+          MAIN_BRANCH=$2 ;;
+        --development-branch|--maint-branch)
+          [[ -n "$2" && ( -z "$MAINT_BRANCH" || "$MAINT_BRANCH" == "$2" ) ]] ||
+            usage_error "empty or conflicting development branch"
+          MAINT_BRANCH=$2 ;;
         --main-ref) MAIN_REF=$2 ;;
         --maint-ref) MAINT_REF=$2 ;;
         --main-commit) MAIN_COMMIT_ARG=$2 ;;
@@ -90,11 +96,17 @@ while (($#)); do
 done
 
 [[ -n "$GIT_DIR_ARG" ]] || usage_error "--git-dir is required"
+[[ -n "$MAIN_BRANCH" && -n "$MAINT_BRANCH" ]] ||
+  usage_error "both --base-branch and --development-branch are required"
 MAIN_REF=${MAIN_REF:-refs/heads/$MAIN_BRANCH}
 MAINT_REF=${MAINT_REF:-refs/heads/$MAINT_BRANCH}
 [[ "$MAIN_BRANCH" != "$MAINT_BRANCH" ]] || usage_error "branch names must differ"
-git check-ref-format "refs/heads/$MAIN_BRANCH" && git check-ref-format "refs/heads/$MAINT_BRANCH" ||
-  usage_error "invalid branch name"
+for branch in "$MAIN_BRANCH" "$MAINT_BRANCH"; do
+  git check-ref-format "refs/heads/$branch" && git check-ref-format --branch "$branch" >/dev/null ||
+    usage_error "invalid branch name: $branch"
+done
+[[ "$MAIN_BRANCH" != "$MAINT_BRANCH/"* && "$MAINT_BRANCH" != "$MAIN_BRANCH/"* ]] ||
+  usage_error "a branch cannot be a directory prefix of the other branch"
 git check-ref-format "$REF_PREFIX/BASE" || usage_error "invalid --ref-prefix"
 
 g() { git --git-dir="$GIT_DIR_ARG" "$@"; }
@@ -313,8 +325,8 @@ case "$RELATION" in
 esac
 
 BASE_REF="$REF_PREFIX/BASE"
-MAIN_CONSTRUCTION_REF="$REF_PREFIX/$MAIN_BRANCH"
-MAINT_CONSTRUCTION_REF="$REF_PREFIX/$MAINT_BRANCH"
+MAIN_CONSTRUCTION_REF="$REF_PREFIX/heads/$MAIN_BRANCH"
+MAINT_CONSTRUCTION_REF="$REF_PREFIX/heads/$MAINT_BRANCH"
 printf 'create %s %s\ncreate %s %s\ncreate %s %s\n' \
   "$BASE_REF" "$BASE_NEW" "$MAIN_CONSTRUCTION_REF" "$MAIN_NEW" \
   "$MAINT_CONSTRUCTION_REF" "$MAINT_NEW" | g update-ref --stdin ||

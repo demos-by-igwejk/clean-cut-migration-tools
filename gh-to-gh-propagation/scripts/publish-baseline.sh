@@ -270,7 +270,7 @@ fi
 if ((LFS_USED)); then
   LFS_REFS=()
   while IFS= read -r ref; do LFS_REFS+=("$ref"); done < <(
-    jq -r '.baseline.construction_refs | to_entries[] | select(.key | endswith("/BASE") | not) | .key' "$MANIFEST")
+    jq -r '.baseline.construction_refs | keys[]' "$MANIFEST")
   target_git -c lfs.url="$TARGET_LFS_URL" -c lfs.pushurl="$TARGET_LFS_URL" \
     lfs push --all "$TARGET_URL" "${LFS_REFS[@]}" || fail "git lfs push failed"
   log "LFS upload finished. Exit status 0 is not proof of upload; run verify-lean-repo.sh."
