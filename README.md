@@ -1,12 +1,36 @@
 # Clean-cut migration tools
 
-Move development to a lean GitHub repository while keeping the source as the historical archive. The tools build a minimal new Git graph from two approved snapshots, publish only the approved target refs, and check content, ancestry, LFS, and configuration. Commit IDs change. Issues, PRs, secrets, and other GitHub metadata do not move with a Git push.
+Move active development of a large GitHub repository to a new, lean repository, and keep the source unchanged as the complete historical archive. The tools build a small new commit graph from approved snapshots of two branches, publish only those branches, and check the target's content, ancestry, Git LFS objects and configuration.
 
-| Choose your interface                                                 | Start a rehearsal                                                                                                           | Resume or hand off                                                           |
-| --------------------------------------------------------------------- | --------------------------------------------------------------------------------------------------------------------------- | ---------------------------------------------------------------------------- |
-| [Manual operator playbook](gh-to-gh-propagation/OPERATOR-PLAYBOOK.md) | Open a new run and follow the staged Bash commands against an approved disposable target. No agent is required.             | Open the existing run directory and follow **Recovery and resume**.          |
-| [Agent-guided migration](.github/skills/clean-cut-migration/SKILL.md) | In this checkout, ask Copilot to rehearse a clean-cut migration. Supply the two branch names and approve each gated action. | Ask to resume the clean-cut migration and supply the existing run directory. |
+## What moves and what stays
 
-Both paths require explicit **base** (intended target default) and **development** branch names. Source refs can be mapped to differently named target branches. Start with the [prerequisite and publication-blocker checks](gh-to-gh-propagation/README.md#publication-blockers-check-before-construction), including destination rules inherited from the organization or enterprise. Both paths use the same local `journal.jsonl`, checkpoint and reports under `gh-to-gh-propagation/.migration-runs/<run-id>/`. Share their approved location, not credentials or secret values.
+- **Moves:** the approved trees of the base and development branches, as new commits with new IDs, and the Git LFS objects those trees reference. `recreate-config.sh` copies repository settings, topics, Actions variables and missing environments.
+- **Stays in the archive:** the old commits and their IDs, tags and other branches, plus issues, pull requests, releases and similar records unless the owners decide to recreate them.
+- **Set up by owners on the target:** secrets, rulesets, team access, webhooks, apps, OIDC trust, environment reviewers and the rest of the [configuration checklist](gh-to-gh-propagation/README.md#7-github-configuration-and-metadata).
 
-See the [technical guide](gh-to-gh-propagation/README.md) for graph design, recovery and acceptance, the [scripts](gh-to-gh-propagation/scripts/) for implementation, and the [regression suite](gh-to-gh-propagation/tests/) for local fixtures. Local checks do not replace a rehearsal on the intended hosts before production cutover.
+## Choose an interface
+
+| Interface | Start a rehearsal | Resume or hand off |
+|---|---|---|
+| [Operator playbook](gh-to-gh-propagation/OPERATOR-PLAYBOOK.md) | Open a new run and run the staged Bash commands against an approved disposable target. No agent is needed. | Open the existing run directory and follow [recovery and resume](gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#recovery-and-resume). |
+| [Agent skill](.github/skills/clean-cut-migration/SKILL.md) | In this checkout, ask Copilot to rehearse a clean-cut migration, then supply the inputs and approve each gate. | Ask Copilot to resume the migration and give it the run directory. |
+
+Both interfaces keep the inputs, checkpoint, journal and reports in the same run directory, `gh-to-gh-propagation/.migration-runs/<run-id>/`, so a run can switch between them. To hand over, share the run directory's location; never share credentials or secret values.
+
+## Before you start
+
+- Agree on the two target branch names: the **base** branch, which becomes the default, and the **development** branch. The guides use `main` and `26A` as examples; the scripts have no defaults. Source refs can have different names from the target branches.
+- Work through the [prerequisite and publication-blocker checks](gh-to-gh-propagation/README.md#publication-blockers-check-before-construction), including rules inherited from the destination organization or enterprise.
+- Install Git, Bash, the GitHub CLI, `jq` and Python 3, plus Git LFS when the source uses it and signing tools when signatures are required.
+- Rehearse on the real source and target hosts before a production cutover.
+
+## Repository layout
+
+| Path | Contents |
+|---|---|
+| [`gh-to-gh-propagation/OPERATOR-PLAYBOOK.md`](gh-to-gh-propagation/OPERATOR-PLAYBOOK.md) | The step-by-step procedure. |
+| [`gh-to-gh-propagation/README.md`](gh-to-gh-propagation/README.md) | The technical guide: graph design, checks, configuration, validation, rollback and acceptance. |
+| [`gh-to-gh-propagation/scripts/`](gh-to-gh-propagation/scripts/) | The migration scripts, `journal.py` and the input reader `branch-inputs.jq`. |
+| [`gh-to-gh-propagation/tests/`](gh-to-gh-propagation/tests/) | The local regression suite. |
+| [`.github/skills/clean-cut-migration/`](.github/skills/clean-cut-migration/) | The agent skill and its input and evidence templates. |
+| `gh-to-gh-propagation/.migration-runs/` | Run directories, ignored by Git. |
