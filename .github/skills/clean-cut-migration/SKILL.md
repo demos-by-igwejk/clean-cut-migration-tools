@@ -34,7 +34,7 @@ Use the host's own tools to ask questions, edit local files and run commands. Pr
 
 ## Start a run
 
-First ask which kind of run this is: **new rehearsal**, **new production migration**, **resume or validate**, or **rollback**. For a resume or rollback, ask for the existing run directory and go to [Resume and rollback](#resume-and-rollback) instead of opening a new run.
+First ask which kind of run this is: **new rehearsal**, **new production migration**, **resume or validate**, or **rollback**. For a resume or rollback, ask for the existing run directory and go to [Resume a run](#resume-a-run) instead of opening a new run; for a rollback, continue with [Roll back](#roll-back) once the run is loaded.
 
 For a new run, follow playbook steps [S1 to S4](../../../gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#start-a-run):
 
@@ -60,9 +60,9 @@ Put the non-secret machine-readable values in `inputs.json`, following the playb
 
 ## Checkpoint and journal
 
-After each step that changes the record, update `state.json` with the playbook's [checkpoint keys](../../../gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#statejson-keys). Each approval records who approved what and when, the exact resource, manifest or action, and its evidence reference. Record the tooling report from playbook step A3, which covers uncommitted and untracked script content.
+After each step that changes the record, update `state.json` with the playbook's [checkpoint keys](../../../gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#statejson-keys), through a temporary file as the playbook shows; its filled-in example after D4 shows the expected shape. Each approval records who approved what and when, the exact resource, manifest or action, and its evidence reference. Record the tooling report from playbook step A3, which covers uncommitted and untracked script content.
 
-Use the statuses `pending`, `in_progress`, `blocked` and `done`. Write each attempt's logs and reports to new numbered files, and never overwrite a manifest or an earlier verification report. Neither the inputs nor the checkpoint count as approval: a resumed session rechecks live state and gets fresh approval for its next remote change.
+Use the statuses `pending`, `in_progress`, `blocked` and `done`. Save the output of A2, C2, D1, D3, E1 and E3 to `logs/` with the playbook's `logfile` and `tee` pattern, and reference each log in the step's journal event. Write each attempt's reports to new numbered files, and never overwrite a manifest or an earlier verification report. Neither the inputs nor the checkpoint count as approval: a resumed session rechecks live state and gets fresh approval for its next remote change.
 
 From S2 onward, journal every step with the playbook's `journal.py` and its [event and phase names](../../../gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#journal-events), sharing one journal and checkpoint with any manual operator. Journal the intent before each action and its outcome, exit status and evidence after it, along with approvals, decisions, failures, retries, handoffs and rollback. If a journal write fails, stop and reconcile any action already attempted. Never write secrets, raw API payloads or transcripts to the journal.
 
@@ -127,13 +127,13 @@ After a failure or interruption, read the live target state and apply the playbo
 
 ### Stage E. Configure, accept and cut over
 
-Playbook steps [E1 to E12](../../../gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#stage-e-configure-accept-and-cut-over).
+Playbook steps [E1 to E13](../../../gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#stage-e-configure-accept-and-cut-over).
 
 **E1. Configuration dry run.** Run `recreate-config.sh` as a dry run and review its inventory. Existing environments are kept: resolve any difference through an owner-approved change, never by deleting an environment to force a copy. Required reviewers, custom protection rules, unreadable custom-rule state and unsupported names can mean the owner must create the environment.
 
 **E2. Gate: configuration apply.** Present the settings and topics replacement, variable-name updates, environment plan, manual categories and any blocked environments, together with the default-branch change.
 
-**E3. Apply.** Ask the operator to type the exact confirmation line the script prints, and pass their text to the script's standard input only after approval. Never generate the confirmation yourself or use `yes`. Run the copier with `--apply`, then set the approved default branch under the same approval, now that the branch exists. Keep Actions disabled. A failed apply can leave settings or environments partly changed, so inventory the target before any rerun.
+**E3. Apply.** Ask the operator to type the exact confirmation line the script asks for, `SOURCE -> TARGET` with the identities the dry run printed, and pass their text to the script's standard input only after approval. Never generate the confirmation yourself or use `yes`. Run the copier with `--apply`, then set the approved default branch under the same approval, now that the branch exists. Keep Actions disabled. A failed apply can leave settings or environments partly changed, so inventory the target before any rerun.
 
 **E4. Manual evidence.** Guide the owners through the ten manual categories in `config-exceptions.json`. They fill in the owner, date, reference and evidence fields, and anything unfinished stays `remediation-pending`. Record real, item-specific exceptions; never fabricate matches or blanket approvals. Help run non-secret, authorized checks, hand secret entry to the operator, and resume once the evidence exists.
 
@@ -143,18 +143,30 @@ Playbook steps [E1 to E12](../../../gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#st
 
 **E7. Live checks.** Run the approved checks, inspect the results, and rerun parity if any setting changed. Commands the user supplies and code from the source repository are not automatically safe to run, so review the selected checks with the operator.
 
-**E8. Final acceptance.** Require the agreed size goal, representative merges on both branches, history-dependent release checks and builds. Check pinned submodule commits, nested modules, LFS and ordinary developer operations without archive credentials. Test branch creation and deletion only within an approved scope, remove only the test refs this run created, and confirm the approved ref state afterwards. Rehearse rollback and the reconciliation of target-only changes on **both** branches, following technical guide §14, and finish with a final parity pass.
+**E8. Final acceptance.** Require the agreed size goal, representative merges on both branches, history-dependent release checks and builds. Check pinned submodule commits, nested modules, LFS and ordinary developer operations without archive credentials. Test branch creation and deletion only within an approved scope, remove only the test refs this run created, and confirm the approved ref state afterwards. A production run also needs the rollback rehearsal (E12) from its accepted rehearsal run. A rehearsal run does its own rollback rehearsal in E12, after cutover, so E9 can approve the rehearsal cutover with only that item open. Finish with a final parity pass.
 
 **E9. Gate: cutover.** Present the acceptance checklist and report paths, and get approval before changing developer or integration routing or allowing development on the target. Identities, source freeze, target integrity and approvals must still match. If any required acceptance check is unresolved, leave the source available.
 
 **E10 and E11. Archival.** If archival is in scope, ask for a separate final approval that names the source host and repository and the accepted target (E10). Then archive the source and confirm its state through the API (E11). Never archive the target. A failed archival stays an open task, and the migration is not complete. If archival is not in scope, skip both steps: leave the source unarchived, record the owner's freeze or read-only controls and the pending archival decision, and report exactly that state.
 
-**E12. Hand off.** Finish with the source and target identities, published baseline refs, evidence directory, validation and acceptance outcome, Actions state, source archival state and any owner-assigned follow-up. Say **complete** only for the agreed scope once every required gate has passed; otherwise say **blocked** or **awaiting approval** and give the exact next action.
+**E12. Rehearse the rollback (rehearsal only).** Push a distinct target-only commit to each target branch, then follow [Roll back](#roll-back) for the case the rehearsal reached, including deleting and recreating the rehearsal target. Because the ported commits move the source, open a new rehearsal run for the current source tips, take it through D4 and journal its run ID. Record each rollback step's duration. A production run skips this step.
 
-## Resume and rollback
+**E13. Hand off.** Finish with the source and target identities, published baseline refs, evidence directory, validation and acceptance outcome, Actions state, source archival state and any owner-assigned follow-up, or the rollback outcome. Say **complete** only for the agreed scope once every required gate has passed; otherwise say **blocked** or **awaiting approval** and give the exact next action.
+
+## Resume a run
 
 To resume, follow playbook steps [R1 to R5](../../../gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#resume-a-run-or-switch-interfaces): read the inputs, checkpoint, journal, manifest and earlier reports, and compare the recorded repository IDs and tooling report with the current ones. A changed identity or tooling, drift or unexpected refs need review before you continue. Revalidate completed steps as needed; a `done` status alone is not enough.
 
 For partial publication or configuration, apply the playbook's [recovery table](../../../gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#recovery-by-observed-state) to the live state and [handle it as a blocker](#handle-a-blocker). The exact-baseline verifier applies to the initial publication. Once developer commits exist, keep the original verification evidence and assess the approved descendants; never rewrite history to make that verifier pass.
 
-For rollback, stop new writes with the owners, preserve the target mirror, LFS objects and configuration evidence, and get approval for each rollback action. Follow technical guide §14: restore routing, reconcile target-only changes onto each source branch with reviewed patches or cherry-picks, and verify both branches. Unarchiving, deleting or recreating a repository always needs its own approval. Never merge the synthetic baseline into the source or discard target-only work.
+## Roll back
+
+Load the run with R1 to R5, then follow playbook steps [X1 to X11](../../../gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#roll-back-a-migration). Before D3 there is nothing to roll back.
+
+- **X1. Identify the case.** Compare the record with the source's live archive state and the target's refs, and name the case: before cutover, after cutover or after archival. If the record and the live state disagree, handle it as a blocker.
+- **X2. Gate: rollback.** Present the case, the reason, the write freeze, disabling the target's Actions, the routing changes, the porting plan and, after archival, unarchiving the source. Deleting or recreating a repository is not part of this approval.
+- **X3 and X4. Freeze and preserve.** Ask the target owner to block pushes and announce the rollback, and disable Actions again if E7 enabled it. Then mirror the target, list and fetch the LFS objects across its whole history, record its refs and identity and, if E3 ran, write a parity report. The report is a comparison, not a copy, so ask the configuration owner to record any configuration the target gained after cutover in the integration change list. Store the mirror with the backup.
+- **X5 and X6. Restore the source.** After archival, unarchive the source and ask its owner to restore branch controls and integrations. After cutover, the owners point routing back to the source and lift its freeze; journal each change.
+- **X7 and X8. Port and verify.** List the target-only commits and guide the change owners as they port each one through the source's normal review, recording it in the commit map. Then verify that every mapped commit is on its source ref, get an owner disposition for each unmapped commit, and build and deploy from the source. Never port by force-pushing, merge the synthetic baseline into the source or discard target-only work.
+- **X9 and X10. Delete and recreate (only on explicit request).** Ask separately, naming the target host, repository and numeric ID. After cutover, ask only once X8 has passed, the mirror is stored and the configuration owner confirms the change list. Check the ID immediately before deleting, then recreate the target through stage A in a new attempt.
+- **X11. Record and continue.** Record the rollback artifact set, keep both repositories until the owners approve the reconciliation, and continue where the playbook's table points.

@@ -65,7 +65,20 @@ This is the step-by-step procedure for a clean-cut migration. Follow it by hand 
   - [E9. Gate: cutover](#e9-gate-cutover)
   - [E10. Gate: archival (only if in scope)](#e10-gate-archival-only-if-in-scope)
   - [E11. Archive the source (only if E10 approved it)](#e11-archive-the-source-only-if-e10-approved-it)
-  - [E12. Hand off and close the run](#e12-hand-off-and-close-the-run)
+  - [E12. Rehearse the rollback (only in rehearsal mode)](#e12-rehearse-the-rollback-only-in-rehearsal-mode)
+  - [E13. Hand off and close the run](#e13-hand-off-and-close-the-run)
+- [Roll back a migration](#roll-back-a-migration)
+  - [X1. Identify the rollback case](#x1-identify-the-rollback-case)
+  - [X2. Gate: rollback](#x2-gate-rollback)
+  - [X3. Stop writes to the target](#x3-stop-writes-to-the-target)
+  - [X4. Preserve the target](#x4-preserve-the-target)
+  - [X5. Unarchive the source (only after archival)](#x5-unarchive-the-source-only-after-archival)
+  - [X6. Restore the routing (only after cutover)](#x6-restore-the-routing-only-after-cutover)
+  - [X7. Port the target-only changes (only after cutover)](#x7-port-the-target-only-changes-only-after-cutover)
+  - [X8. Verify the source branches (only after cutover)](#x8-verify-the-source-branches-only-after-cutover)
+  - [X9. Gate: delete and recreate the target (only if requested)](#x9-gate-delete-and-recreate-the-target-only-if-requested)
+  - [X10. Delete and recreate the target (only if X9 approved it)](#x10-delete-and-recreate-the-target-only-if-x9-approved-it)
+  - [X11. Record the rollback and continue](#x11-record-the-rollback-and-continue)
 - [Recover from a failure or blocker](#recover-from-a-failure-or-blocker)
   - [F1. Stop and record the blocker](#f1-stop-and-record-the-blocker)
   - [F2. Present the options](#f2-present-the-options)
@@ -97,8 +110,9 @@ This is the step-by-step procedure for a clean-cut migration. Follow it by hand 
 - Use Bash with `set -Eeuo pipefail`, `umask 077` and `GIT_NO_REPLACE_OBJECTS=1`, and leave tracing off.
 - Pass credentials only through `gh` and Git credential helpers, never as command arguments. Leave the global Git identity and credential settings unchanged.
 - Set `PHASE` and `ATTEMPT` as the [journal events](#journal-events) reference describes. Before each command, journal an `intent` with its step, non-secret arguments and destination. Afterwards, journal `pass`, `fail` or `blocked` with the exit code and a numbered evidence reference. [B8](#b8-inspect-the-source-tips) shows the full pattern.
-- Write each attempt's logs and reports to new numbered files.
-- When a nonzero exit is possible, capture the status, inspect it and stop the phase if needed. Never append `|| true`. If you pipe through `tee`, keep `pipefail` and the script's own exit status.
+- Write each attempt's reports to new numbered files.
+- Save the output of A2, C2, D1, D3, E1 and E3 to `logs/`, as their blocks show: `log=$(logfile STEP)` names a new file, and `2>&1 | tee "$RUN_DIR/$log"` saves the output while you read it. `pipefail` keeps the script's own exit status through `tee`. Use the same pattern for any other command whose output you need as evidence, and reference the log in the step's journal event. Never log credentials or `gh auth` output.
+- When a nonzero exit is possible, capture the status, inspect it and stop the phase if needed. Never append `|| true`.
 - Never run the publication or configuration scripts in a loop that retries failures.
 - Journal each owner's `decision` or `approval`, with its exact scope and reference, before the action it covers, including actions taken outside the CLI.
 - Keep journal actions short. Do not paste commands or transcripts.
@@ -108,7 +122,7 @@ This is the step-by-step procedure for a clean-cut migration. Follow it by hand 
 
 ## Start a run
 
-Phase: `intake`. To continue an existing run, use [R1](#r1-load-the-run) instead.
+Phase: `intake`. To continue or roll back an existing run, use [R1](#r1-load-the-run) instead.
 
 ### S1. Agree on the run basics
 
@@ -151,7 +165,7 @@ Record the freeze, backup and rollback owners and the acceptance checks in `stat
 
 ### S4. Load the inputs in every shell
 
-Each shell-tool call can start a fresh process, so variables, functions and the working directory do not carry over. Run this block now and at the start of every later shell, using approved path overrides where supplied. From A7 on, also repeat its two URL assignments.
+Each shell-tool call can start a fresh process, so variables, functions and the working directory do not carry over. Run this block now and at the start of every later shell, using approved path overrides where supplied. In a new shell, also repeat the assignments that earlier steps made: A7's two URLs from A7 on, D1's `PUBLISH_ARGS`, with any review flags, from D1 on, and E1's `CONFIG_ARGS` from E1 on.
 
 ```bash
 set -Eeuo pipefail
@@ -161,6 +175,7 @@ ROOT=$(git rev-parse --show-toplevel)
 SCRIPTS="$ROOT/gh-to-gh-propagation/scripts"
 : "${RUN_DIR:?use the approved run directory}" "${ACTOR:?set the operator}"
 journal() { python3 "$SCRIPTS/journal.py" --run-dir "$RUN_DIR" --actor "$ACTOR" --phase "$PHASE" --attempt "$ATTEMPT" "$@"; }
+logfile() { printf 'logs/%s-%s-%s.log\n' "$1" "$ATTEMPT" "$(date -u +%Y%m%dT%H%M%SZ)"; }
 INPUTS=${INPUTS:-"$RUN_DIR/inputs.json"}
 jq -er -f "$SCRIPTS/check-inputs.jq" "$INPUTS" >/dev/null
 SOURCE_HOST=$(jq -er '.source.host' "$INPUTS")
@@ -191,9 +206,11 @@ BRANCH_ARGS=(--base-branch "$BASE_BRANCH" --development-branch "$DEV_BRANCH"
 
 The block stops while `inputs.json` is incomplete. [`check-inputs.jq`](scripts/check-inputs.jq) prints one line for each missing or invalid field, such as `approval_reference: required`, and `git check-ref-format` then checks the branch and ref names. Correct the file and run the block again. Use real names and references: the check confirms a value's form, not that it is true.
 
+The block also defines `journal`, which appends to the run's journal, and `logfile`, which names a new log file such as `logs/D3-2-20260414T140512Z.log` from the step ID, the attempt and the UTC time.
+
 ## Resume a run or switch interfaces
 
-Use these steps instead of S1 to S3 to continue an existing run, whether it was started by hand or by the agent. Use the original `RUN_DIR`, and never run S2 again, copy the templates or reinitialize any file.
+Use these steps instead of S1 to S3 to continue an existing run or roll it back, whether it was started by hand or by the agent. Use the original `RUN_DIR`, and never run S2 again, copy the templates or reinitialize any file.
 
 ### R1. Load the run
 
@@ -213,7 +230,7 @@ Append a `resume` or `handoff` event that references `state.json`. A v1 run that
 
 ### R5. Get fresh approval
 
-Get fresh approval before the next remote change, then continue with the first step that the record does not show as verified.
+Get fresh approval before the next remote change, then continue with the first step that the record does not show as verified. For a rollback, continue at [X1](#x1-identify-the-rollback-case).
 
 ## Stage A. Prepare tooling and the target
 
@@ -233,10 +250,11 @@ gh --version
 jq --version
 gh auth status --hostname "$SOURCE_HOST"
 gh auth status --hostname "$TARGET_HOST"
-python3 -m unittest discover -s "$ROOT/gh-to-gh-propagation/tests" -v
+log=$(logfile A2)
+python3 -m unittest discover -s "$ROOT/gh-to-gh-propagation/tests" -v 2>&1 | tee "$RUN_DIR/$log"
 ```
 
-If a tool is missing, report it and ask for approval to install it; do not skip the checks that need it. If authentication fails, have the operator sign in to that host securely and repeat the check. Keep credential and debug output out of the evidence.
+The log keeps the test results, including any skipped test, which counts as not covered. If a tool is missing, report it and ask for approval to install it; do not skip the checks that need it. If authentication fails, have the operator sign in to that host securely and repeat the check. Keep credential and debug output out of the evidence.
 
 ### A3. Record the tooling report
 
@@ -421,10 +439,10 @@ fi
 
 ### B9. Read the inspection values
 
-Load the values B10 uses. In a new shell, run this block again before B10.
+Load the values B10 uses. In a new shell, run this block again before B10. If `ATTEMPT` has changed since B8, first set `INSPECT` to the B8 report that C1 will approve.
 
 ```bash
-INSPECT="$RUN_DIR/reports/inspect-$ATTEMPT.txt"
+INSPECT=${INSPECT:-"$RUN_DIR/reports/inspect-$ATTEMPT.txt"}
 kv() { sed -n "s/^$1=//p" "$INSPECT"; }
 MAIN_SOURCE=$(kv MAIN_SOURCE); MAIN_TREE=$(kv MAIN_TREE)
 MAINT_SOURCE=$(kv MAINT_SOURCE); MAINT_TREE=$(kv MAINT_TREE)
@@ -469,6 +487,7 @@ The owners approve the two frozen commit IDs, the selected trees, the ancestry a
 Set `MAIN_SOURCE` and `MAINT_SOURCE` to the approved base and development commit IDs; the scripts keep the older `main` and `maint` labels. The block sets the commit identity in this shell only, adds the signing option when `signing.required` is `true`, and builds:
 
 ```bash
+log=$(logfile C2)
 GIT_AUTHOR_NAME=$(jq -er '.commit_identity.name' "$INPUTS")
 GIT_AUTHOR_EMAIL=$(jq -er '.commit_identity.email' "$INPUTS")
 export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL
@@ -483,10 +502,11 @@ if [[ $SIGNING == true ]]; then
   KEY_REFERENCE=$(jq -r '.signing.key_reference // ""' "$INPUTS")
   if [[ -n $KEY_REFERENCE ]]; then BUILD_ARGS+=(--signing-key "$KEY_REFERENCE"); else BUILD_ARGS+=(--sign); fi
 fi
-bash "$SCRIPTS/build-baseline.sh" build --git-dir "$CONSTRUCTION" "${BRANCH_ARGS[@]}" "${BUILD_ARGS[@]}"
+bash "$SCRIPTS/build-baseline.sh" build --git-dir "$CONSTRUCTION" "${BRANCH_ARGS[@]}" "${BUILD_ARGS[@]}" 2>&1 |
+  tee "$RUN_DIR/$log"
 ```
 
-A blank `signing.key_reference` signs with the configured key. For approved cleaned trees that exist in the construction mirror and whose differences were reviewed, add `--main-tree`, `--maint-tree` or `--base-tree` to `BUILD_ARGS` before the last line. Journal every extra argument and run the command exactly as approved.
+A blank `signing.key_reference` signs with the configured key. For approved cleaned trees that exist in the construction mirror and whose differences were reviewed, add `--main-tree`, `--maint-tree` or `--base-tree` to `BUILD_ARGS` before the build command. Journal every extra argument and run the command exactly as approved.
 
 `build` creates the construction refs before it writes the manifest. If it fails after that point, inspect both before retrying.
 
@@ -524,7 +544,8 @@ PUBLISH_ARGS=(--manifest "$MANIFEST" --git-dir "$CONSTRUCTION"
   --source-url "$SOURCE_URL" --target-url "$TARGET_URL"
   --target-host "$TARGET_HOST" --target-repo "$TARGET_REPO"
   --max-push-bytes "$(jq -er '.max_push_bytes' "$INPUTS")")
-bash "$SCRIPTS/publish-baseline.sh" "${PUBLISH_ARGS[@]}"
+log=$(logfile D1)
+bash "$SCRIPTS/publish-baseline.sh" "${PUBLISH_ARGS[@]}" 2>&1 | tee "$RUN_DIR/$log"
 ```
 
 If the dry run stops on active rules or a root `.lfsconfig`, complete the owner review first, then add `--rules-reviewed` or `--lfsconfig-reviewed` to `PUBLISH_ARGS` and run the dry run again.
@@ -538,7 +559,8 @@ Journal the passing dry run and the approval, tied to the exact manifest, target
 Repeat the dry run's arguments with `--apply`:
 
 ```bash
-bash "$SCRIPTS/publish-baseline.sh" "${PUBLISH_ARGS[@]}" --apply
+log=$(logfile D3)
+bash "$SCRIPTS/publish-baseline.sh" "${PUBLISH_ARGS[@]}" --apply 2>&1 | tee "$RUN_DIR/$log"
 ```
 
 Never raise the size limit to get past a platform limit, remove a failing rule check, or switch to another target URL. A changed manifest or destination needs a new publication approval. Keep the source frozen throughout. If the command fails or the connection drops, go to [F1](#f1-stop-and-record-the-blocker) and read the target refs before anything else.
@@ -571,7 +593,7 @@ Review flags never waive a hard failure. Pass `--submodules-reviewed` only after
 
 ## Stage E. Configure, accept and cut over
 
-Phases: `configuration` for E1 to E5, `acceptance` for E6 to E8, `cutover` for E9 and `archival` for E10 and E11. E12 keeps the phase of the step before it.
+Phases: `configuration` for E1 to E5, `acceptance` for E6 to E8, `cutover` for E9, `archival` for E10 and E11, and `rollback` for E12. E13 keeps the phase of the step before it.
 
 ### E1. Run the configuration dry run
 
@@ -580,10 +602,11 @@ S4 sets `EXCEPTIONS` from `exceptions_file`; keep that file out of version contr
 ```bash
 CONFIG_ARGS=(--source "$SOURCE_REPO" --target "$TARGET_REPO"
   --source-host "$SOURCE_HOST" --target-host "$TARGET_HOST")
-bash "$SCRIPTS/recreate-config.sh" "${CONFIG_ARGS[@]}"
+log=$(logfile E1)
+bash "$SCRIPTS/recreate-config.sh" "${CONFIG_ARGS[@]}" 2>&1 | tee "$RUN_DIR/$log"
 ```
 
-Read the environment plan as well as the exit code, because a dry run can exit `0` with blocked environments. Resolve those with their owners before E2. The script copies a limited set of settings (technical guide §8).
+Read the environment plan as well as the exit code, because a dry run can exit `0` with blocked environments. Resolve those with their owners before E2. The script copies a limited set of settings (technical guide §8), and its inventory omits variable and secret values.
 
 ### E2. Gate: configuration apply
 
@@ -591,10 +614,12 @@ Present the dry run's settings and topics replacement, variable updates, environ
 
 ### E3. Apply the configuration and set the default branch
 
-Ask the operator for the exact confirmation line the script prints and set `CONFIRM` to their response. Then apply and set the default branch:
+Ask the operator for the exact confirmation line the script asks for, `SOURCE -> TARGET` with the Source and Target identities E1 printed, and set `CONFIRM` to their response. Then apply and set the default branch:
 
 ```bash
-printf '%s\n' "$CONFIRM" | bash "$SCRIPTS/recreate-config.sh" "${CONFIG_ARGS[@]}" --apply
+log=$(logfile E3)
+printf '%s\n' "$CONFIRM" | bash "$SCRIPTS/recreate-config.sh" "${CONFIG_ARGS[@]}" --apply 2>&1 |
+  tee "$RUN_DIR/$log"
 gh api --hostname "$TARGET_HOST" -H "X-GitHub-Api-Version: $TARGET_GH_API_VERSION" \
   --method PATCH "repos/$TARGET_REPO" -f default_branch="$BASE_BRANCH" --silent
 actual_default=$(gh api --hostname "$TARGET_HOST" -H "X-GitHub-Api-Version: $TARGET_GH_API_VERSION" \
@@ -629,7 +654,7 @@ Apply the approved Actions policy rather than a new repository's defaults, then 
 
 ### E8. Complete final acceptance
 
-Complete technical guide §10, §14 and §15: measured size, merges, fresh clones, nested submodules, builds, live automation and the rollback rehearsal on both branches. Run E5 again for the final parity pass; cutover approval needs it and no open mandatory gate.
+Complete technical guide §10 and §15: measured size, merges, fresh clones, nested submodules, builds and live automation on both branches. A production run also needs the rollback rehearsal ([E12](#e12-rehearse-the-rollback-only-in-rehearsal-mode)) from the run that `rehearsal_evidence_reference` names. In a rehearsal run, E12 completes §15's rollback item after cutover, so E9 can approve the rehearsal cutover with only that item open. Run E5 again for the final parity pass; cutover approval needs it and no other open mandatory gate.
 
 ### E9. Gate: cutover
 
@@ -652,9 +677,190 @@ gh api --hostname "$SOURCE_HOST" -H "X-GitHub-Api-Version: $SOURCE_GH_API_VERSIO
 
 Confirm the target is still active. Treat a failed API call as "not archived" until a read returns `true`.
 
-### E12. Hand off and close the run
+### E12. Rehearse the rollback (only in rehearsal mode)
 
-Whether or not the source was archived, journal a `handoff` that references the final checkpoint, the archival state and any open owner actions, and mark the run done only for its accepted scope. Keep the run evidence and backups; never clean up repositories or run directories automatically.
+A production run skips this step. In a rehearsal run, prove on the rehearsal repositories that target-only work survives a rollback and that publication can restart:
+
+1. Push a distinct target-only commit to each target branch through the target's normal workflow, as developers would after cutover.
+2. Run [X1](#x1-identify-the-rollback-case) to X11 for the case the rehearsal reached, including X9 and X10, which delete and recreate the rehearsal target. A test clone and a test CI job stand in for the routing in X6. Note when each step starts and ends.
+3. The ported commits moved the rehearsal source, and `publish-baseline.sh` stops on drift, so open a new rehearsal run at S1 for the current source tips. Take it through D4 against the recreated target, hand it off with E13, and journal its run ID in this run.
+4. Record each step's duration in the rollback artifact set. The journal holds each step's arguments and the logs its output.
+
+### E13. Hand off and close the run
+
+Whether or not the source was archived, journal a `handoff` that references the final checkpoint, the archival state and any open owner actions, and mark the run done only for its accepted scope. After a rollback, record its outcome instead. Keep the run evidence and backups; never clean up repositories or run directories automatically.
+
+## Roll back a migration
+
+Phase: `rollback`. Use these steps when the owners ask to undo a published migration, or when E12 rehearses the rollback. To roll back from a new session, load the run with R1 to R5 first. Before D3 there is nothing to roll back, because the source is unchanged and the target holds no refs, so stop at [F1](#f1-stop-and-record-the-blocker) instead. Technical guide [§14](README.md#14-rollback-and-cutover) explains the three cases.
+
+### X1. Identify the rollback case
+
+Read the journal and `state.json`, then read the source's archive state and the target's refs:
+
+```bash
+gh api --hostname "$SOURCE_HOST" -H "X-GitHub-Api-Version: $SOURCE_GH_API_VERSION" \
+  "repos/$SOURCE_REPO" --jq '.archived'
+git ls-remote --refs "$TARGET_URL"
+```
+
+Match the record and the live state to one case, and record it under `rollback` in `state.json`. If they disagree, for example the API prints `true` but the journal shows no archival, stop at F1.
+
+| Case | When | Steps |
+|---|---|---|
+| Before cutover | D3 published, and E9 has no go approval. | X2 to X4. Then X9 and X10 if the owners want a clean restart, and X11. |
+| After cutover | E9 approved the cutover, and the source is not archived. | X2 to X4, X6 to X8 and X11. X9 and X10 only on a further explicit request. |
+| After archival | E11 archived the source. | X2 to X8 and X11. X9 and X10 only on a further explicit request. |
+
+### X2. Gate: rollback
+
+Present the case, the reason, the write freeze on both repositories, disabling the target's Actions, the routing changes, the porting plan for target-only changes and, after archival, unarchiving the source. Journal the rollback owner's approval of that scope. Deleting or recreating a repository is not part of it; X9 asks for that separately.
+
+### X3. Stop writes to the target
+
+The target owner blocks pushes to both target branches through the approved mechanism, such as a ruleset that restricts updates, and announces the rollback to developers and integration owners. Journal the freeze and when it took effect. If E7 enabled Actions, disable it again and confirm that the last command prints `false`:
+
+```bash
+gh api --hostname "$TARGET_HOST" -H "X-GitHub-Api-Version: $TARGET_GH_API_VERSION" \
+  --method PUT "repos/$TARGET_REPO/actions/permissions" -F enabled=false
+gh api --hostname "$TARGET_HOST" -H "X-GitHub-Api-Version: $TARGET_GH_API_VERSION" \
+  "repos/$TARGET_REPO/actions/permissions" --jq '.enabled'
+```
+
+### X4. Preserve the target
+
+Before anything else changes, mirror the target and record its refs and identity in new files:
+
+```bash
+ROLLBACK_MIRROR="$RUN_DIR/target-rollback-$ATTEMPT.git"
+git clone --mirror "$TARGET_URL" "$ROLLBACK_MIRROR"
+git --git-dir="$ROLLBACK_MIRROR" fsck --full
+git --git-dir="$ROLLBACK_MIRROR" for-each-ref --format='%(refname) %(objectname)' \
+  > "$RUN_DIR/reports/rollback-target-refs-$ATTEMPT.txt"
+gh api --hostname "$TARGET_HOST" -H "X-GitHub-Api-Version: $TARGET_GH_API_VERSION" \
+  "repos/$TARGET_REPO" \
+  --jq '{id,full_name,html_url,clone_url,ssh_url,archived,visibility,default_branch}' \
+  > "$RUN_DIR/reports/rollback-target-identity-$ATTEMPT.json"
+```
+
+List the Git LFS files across the target's whole history, including any added after cutover. This needs Git LFS installed even when the source had none:
+
+```bash
+git --git-dir="$ROLLBACK_MIRROR" lfs ls-files --all --size \
+  > "$RUN_DIR/reports/rollback-target-lfs-files-$ATTEMPT.txt"
+```
+
+If the list has files, fetch them into the mirror:
+
+```bash
+TARGET_LFS_URL="${TARGET_URL%/}/info/lfs"
+git --git-dir="$ROLLBACK_MIRROR" -c lfs.url="$TARGET_LFS_URL" -c remote.origin.lfsurl="$TARGET_LFS_URL" \
+  lfs fetch --all origin
+```
+
+If E3 applied the configuration, write a parity report that shows how the target's configuration now differs from the source's. Exit `1` is expected here, because the report also lists what changed since E5. Exit `2` means a side could not be read; fix the cause and run the block again.
+
+```bash
+status=0
+bash "$SCRIPTS/validate-config-parity.sh" "${CONFIG_ARGS[@]}" --exceptions "$EXCEPTIONS" \
+  --report "$RUN_DIR/reports/rollback-parity-$ATTEMPT.json" || status=$?
+[[ $status -le 1 ]]
+```
+
+The report is a comparison, not a copy of the configuration: it covers only the items in technical guide §9, names a target-only environment without its details, and leaves out rulesets, webhooks and apps. The configuration owner records any configuration the target gained after cutover, such as environments, rulesets, variables, webhooks and apps, in the integration change list, without secret values.
+
+Store the mirror, with its LFS objects, alongside the B6 backup and check that it is readable there. In a new shell or attempt, set `ROLLBACK_MIRROR` to this mirror's path before X7.
+
+### X5. Unarchive the source (only after archival)
+
+Under the X2 approval, the source owner, or the operator on their behalf, unarchives the source. Confirm that the last command prints `false`:
+
+```bash
+gh api --hostname "$SOURCE_HOST" -H "X-GitHub-Api-Version: $SOURCE_GH_API_VERSION" \
+  --method PATCH "repos/$SOURCE_REPO" -F archived=false
+gh api --hostname "$SOURCE_HOST" -H "X-GitHub-Api-Version: $SOURCE_GH_API_VERSION" \
+  "repos/$SOURCE_REPO" --jq '.archived'
+```
+
+Treat a failed call as "still archived" until a read returns `false`. The source owner then restores the branch controls and integrations that were changed for the freeze or the archival.
+
+### X6. Restore the routing (only after cutover)
+
+Following the integration change list, point developer remotes, CI, deployment credentials, OIDC trust, webhooks and other integrations back to the source, and lift the source write freeze for the agreed branches. Journal each change and who made it.
+
+### X7. Port the target-only changes (only after cutover)
+
+List the commits that the target branches gained after publication. The list leaves out everything reachable from either published baseline commit, so a merge between the two branches does not list a baseline as target work:
+
+```bash
+: "${ROLLBACK_MIRROR:?set to the X4 mirror}"
+TARGET_ONLY="$RUN_DIR/reports/rollback-target-only-$ATTEMPT.txt"
+target_only() {
+  printf '# %s -> %s\n' "$1" "$2"
+  jq -er '.target_refs[] | "^" + .' "$MANIFEST" |
+    git --git-dir="$ROLLBACK_MIRROR" log --stdin --reverse --format='%H %s' "refs/heads/$1"
+}
+{ target_only "$BASE_BRANCH" "$BASE_REF"; target_only "$DEV_BRANCH" "$DEV_REF"; } > "$TARGET_ONLY"
+touch "$RUN_DIR/rollback-commit-map.txt"
+```
+
+Each section of the list starts with the target branch and the source ref its changes go back to. A commit listed under both branches reached the second one through a merge between them; port it once, to the ref its owner chooses, and record how the merge is handled. Branches and tags created on the target after cutover also hold target-only work; the X4 ref list shows them, and their owners decide where each one goes.
+
+The change owners port each listed commit to its source ref with reviewed patches or cherry-picks, in their own clones and through the source's normal review. If the source ref is not a writable branch, such as a tag, the source owner names the destination branch. If C2 used cleaned trees, a commit's diff can touch content that the source holds differently, so review each one. Never force-push target work to the source, and never merge the synthetic baseline into it.
+
+Record each ported commit as one line in `rollback-commit-map.txt` in the run directory, which the block creates empty: the target commit ID, the new source commit ID and the source ref it landed on, separated by spaces.
+
+### X8. Verify the source branches (only after cutover)
+
+Mirror the source again and check that every mapped commit is on its source ref, then list each target-only commit the map does not cover. In a new shell or attempt, set `TARGET_ONLY` to the X7 list first.
+
+```bash
+: "${TARGET_ONLY:?set to the X7 list}"
+SOURCE_CHECK="$RUN_DIR/source-rollback-$ATTEMPT.git"
+UNMAPPED="$RUN_DIR/reports/rollback-unmapped-$ATTEMPT.txt"
+git clone --mirror "$SOURCE_URL" "$SOURCE_CHECK"
+while read -r _ new ref || [[ -n $new ]]; do
+  git --git-dir="$SOURCE_CHECK" merge-base --is-ancestor "$new" "$ref"
+done < "$RUN_DIR/rollback-commit-map.txt"
+awk '!/^#/ {print $1}' "$TARGET_ONLY" | sort -u > "$UNMAPPED.listed"
+awk '{print $1}' "$RUN_DIR/rollback-commit-map.txt" | sort -u > "$UNMAPPED.mapped"
+comm -23 "$UNMAPPED.listed" "$UNMAPPED.mapped" > "$UNMAPPED"
+rm "$UNMAPPED.listed" "$UNMAPPED.mapped"
+cat "$UNMAPPED"
+```
+
+The block stops at the first mapped commit that is missing from its ref, or if the X7 list or the commit map cannot be read. Each commit in `rollback-unmapped-<attempt>.txt` needs a recorded owner disposition, such as a merge whose changes were ported with its parents. Then build and deploy each source branch with the original configuration and credentials, and journal the results.
+
+### X9. Gate: delete and recreate the target (only if requested)
+
+Before cutover, the owners can approve deleting the target and recreating it empty to restart publication. Force-pushing cannot remove objects that were already published, so this is the only clean restart. After cutover, ask only on a further explicit request, once X8 has passed, the X4 mirror is stored with the backup and the configuration owner confirms that the integration change list holds the target-only configuration. Present the target host, repository and numeric ID from X4, and journal the approval.
+
+### X10. Delete and recreate the target (only if X9 approved it)
+
+Set `APPROVED_TARGET_ID` to the ID that X9 approved, then check it and delete the target:
+
+```bash
+: "${APPROVED_TARGET_ID:?set to the target ID X9 approved}"
+actual_id=$(gh api --hostname "$TARGET_HOST" -H "X-GitHub-Api-Version: $TARGET_GH_API_VERSION" \
+  "repos/$TARGET_REPO" --jq '.id')
+[[ "$actual_id" == "$APPROVED_TARGET_ID" ]]
+gh api --hostname "$TARGET_HOST" -H "X-GitHub-Api-Version: $TARGET_GH_API_VERSION" \
+  --method DELETE "repos/$TARGET_REPO"
+```
+
+If the deletion is denied, the token may lack the `delete_repo` scope, which the operator adds with `gh auth refresh --hostname "$TARGET_HOST" --scopes delete_repo`, or the organization may let only its owners delete repositories.
+
+Then, in a new attempt and under the X9 approval, recreate the target with the A6 block, run the target half of the A4 block, and run A7 to A10. A8 disables Actions before anything is pushed.
+
+### X11. Record the rollback and continue
+
+Record the rollback artifact set under `rollback` in `state.json`: the B6 backup, the B3 and X4 ref lists, the manifest, the X4 mirror, LFS list and parity report, the X7 list and commit map, the X8 unmapped list with its dispositions, the approvals, the integration change list and the logs of the rollback commands. Keep both repositories until the owners approve the reconciliation. Then continue:
+
+| Situation | Next step |
+|---|---|
+| A rehearsal, sent here by E12 | Return to E12, item 3. |
+| Before cutover, with a recreated target | D1 with the existing manifest, or C4 if the baseline must change. The new target needs a new D2 approval. |
+| Any other case | E13. |
 
 ## Recover from a failure or blocker
 
@@ -662,7 +868,7 @@ Use these steps when a check fails or a blocker appears at any step. Keep that s
 
 ### F1. Stop and record the blocker
 
-Stop the phase. Journal `blocked` with the observation and evidence, and mark the checkpoint blocked.
+Stop the phase. Journal `blocked` with the observation and its evidence, such as the failing step's log or report, and mark the checkpoint blocked.
 
 ### F2. Present the options
 
@@ -697,18 +903,18 @@ Resume at the failed step only when the blocker is cleared. A changed target or 
 | After a publication error, the target has other refs | Stop and keep the evidence. Never force-push or reset the target. |
 | Configuration apply failed | Inventory the target before another apply. Existing environments may be partly configured and the copier never changes them, so reconcile them under a new approval. Keep Actions disabled. |
 | Verification reports `REVIEW` | Record an owner and disposition for each item, and resolve archive dependencies and incomplete checks. The phase passes only when every item is remediated or has an approved disposition. |
-| Developer commits exist after cutover | The exact-baseline checks no longer apply. Keep the original mirror and report, verify approved ancestry and target-only changes, and follow the rollback procedure if requested. |
+| Developer commits exist after cutover | The exact-baseline checks no longer apply. Keep the original mirror and report, and verify approved ancestry and target-only changes. If the owners ask for a rollback, start at [X1](#x1-identify-the-rollback-case). |
 | Approval, credentials or tools unavailable | Mark the phase blocked and ask for the specific missing item. Never skip the check or change permissions without approval. |
-| Rollback requested | Preserve both repositories, coordinate the write freeze and get approval for each rollback action. Restore the approved routing and port target-only changes to each branch separately. Unarchive only with approval, and delete or recreate a repository only on a further explicit request after all work is preserved. |
+| Rollback requested | Start at [X1](#x1-identify-the-rollback-case). Every rollback action needs the X2 approval, and deleting or recreating a repository needs its own (X9). |
 
 ## Playbook and skill
 
 The [agent skill](../.github/skills/clean-cut-migration/SKILL.md) is the agent's interface to this playbook, not a separate procedure.
 
-- The skill has no commands of its own. It tells the agent to run this playbook's blocks as shown, and its sections follow the same start, resume, stage and failure steps, naming the step IDs each one covers.
+- The skill has no commands of its own. It tells the agent to run this playbook's blocks as shown, and its sections follow the same start, resume, stage, rollback and failure steps, naming the step IDs each one covers.
 - The skill adds the agent's conduct: how it asks for inputs and approvals, what it must never do, and how it pauses at a blocker until the operator chooses a resolution.
 - Both interfaces use the same run directory files, input fields, `check-inputs.jq`, checkpoint keys, and journal events and phases, so a run can switch interfaces at any step through R1.
-- The skill links to the start, resume, stage and failure headings, to S2 and the recovery table, and to each run directory reference section. Renaming one of those headings breaks its links.
+- The skill links to the start, resume, stage, rollback and failure headings, to S2 and the recovery table, and to each run directory reference section. Renaming one of those headings breaks its links.
 
 Keep these in step whenever either file changes: step IDs and headings, commands and flags, gates and what each one approves, run directory files, input fields, checkpoint keys, and journal events and phases.
 
@@ -726,11 +932,11 @@ Paths are relative to the run directory, and `<attempt>` is the `ATTEMPT` number
 | `config-exceptions.json` | S2 (template), E4 | Manual configuration evidence. | E5 |
 | `state.json` | S2, then every stage | The checkpoint; see the [keys](#statejson-keys). | R2, every handoff |
 | `journal.jsonl` | Every step, through `journal.py` | One event per line; see the [events](#journal-events). | R2, audit |
-| `logs/` | Any step that captures command output | Numbered command logs for each attempt. | F1, audit |
+| `logs/<step>-<attempt>-<UTC time>.log` | A2, C2, D1, D3, E1, E3 and any other logged command | The command's output, named by `logfile`. | F1, audit |
 | `reports/tooling-<attempt>.txt` | A3 | The tooling revision, uncommitted script changes and each script's blob hash. | R3 |
 | `source-identity.json` | A4 | The source's `id`, `full_name`, `html_url`, `clone_url`, `ssh_url`, `archived`, `visibility` and `default_branch`, from the API. | A5, A7 (`SOURCE_URL`) |
 | `target-identity.json` | A4, again after A6 | The same fields for the target. | A5, A7 (`TARGET_URL`) |
-| `target-actions-before.json` | A8 | The target's Actions permissions before A8 disabled them. | E7, rollback |
+| `target-actions-before.json` | A8 | The target's Actions permissions before A8 disabled them. | E7 |
 | `reports/target-rules-<attempt>.txt` | A9 | The active rules for both branch names. | A10 |
 | `source-archive-backup.git/` | B2 | The archive backup mirror, never modified. | B3 to B7, durable backup |
 | `source-construction.git/` | B2 | The construction mirror, where `build` adds `refs/migration/*`. | B8 to D3 |
@@ -744,6 +950,14 @@ Paths are relative to the run directory, and `<attempt>` is the `ATTEMPT` number
 | `target-verification-<attempt>.git/` | D4 | A fresh mirror of the published target. | D4 |
 | `reports/verify-<attempt>.json` | D4 | The verification report (technical guide §10.1). | E9 |
 | `reports/parity-<attempt>.json` | E5 | The parity report (technical guide §9). | E8, E9 |
+| `target-rollback-<attempt>.git/` | X4 | A mirror of the target before the rollback changed anything. | X7, rollback artifact set |
+| `reports/rollback-target-refs-<attempt>.txt`, `reports/rollback-target-identity-<attempt>.json` | X4 | The target's refs and identity at the start of the rollback. | X7, X9, X10 |
+| `reports/rollback-target-lfs-files-<attempt>.txt` | X4 | LFS files across the target's history, including any added after cutover. | X4, rollback artifact set |
+| `reports/rollback-parity-<attempt>.json` | X4 (only if E3 ran) | How the target's configuration differed from the source's at the start of the rollback. | Rollback artifact set |
+| `reports/rollback-target-only-<attempt>.txt` | X7 | The commits the target branches gained after publication. | X7, X8 |
+| `rollback-commit-map.txt` | X7 | One line per ported commit: target commit, new source commit and source ref. | X8, X11 |
+| `source-rollback-<attempt>.git/` | X8 | A fresh mirror of the source after porting. | X8 |
+| `reports/rollback-unmapped-<attempt>.txt` | X8 | Target-only commits the commit map does not cover. | X8, X11 |
 
 ### `inputs.json` fields
 
@@ -778,20 +992,76 @@ S2 writes `schema`, `run_id`, `phase` and `status`; add the other keys as the ru
 |---|---|
 | `schema`, `run_id` | `clean-cut-migration-state/v1` and the run ID. |
 | `mode`, `phase`, `status` | The run mode, the current phase and its status: `pending`, `in_progress`, `blocked` or `done`. |
-| `paths` | Absolute paths of the tooling checkout, run directory, mirrors and manifest. |
+| `paths` | Absolute paths of the tooling checkout and the run directory, and of `inputs.json` or the exceptions file when an override puts them elsewhere. The other run files sit at the fixed paths in the [files table](#run-directory-files). |
 | `tooling` | The tooling commit and the latest `reports/tooling-<attempt>.txt` from A3. |
 | `repositories` | Host, `OWNER/REPO`, numeric ID and canonical clone URL of the source and the target. |
 | `owners` | The freeze, backup, rollback and configuration owners. |
 | `acceptance` | The size metric and threshold, backup destination, and named CI, build and deployment checks. |
 | `approvals` | One entry per approval: gate, approver, exact scope (resource, manifest or action), reference and UTC time. |
-| `blockers` | Each open blocker's gate, cause, owner and chosen resolution. |
+| `blockers` | Each blocker's step, cause, owner, chosen resolution and status: `open` or `resolved`. |
 | `evidence` | Report paths and exit codes, with static parity kept apart from live acceptance evidence. |
+| `rollback` | The case from X1, the X9 decision, and the X4 mirror and commit map paths, then the artifact set from X11. |
+
+Update the file through a temporary file so that a failed write never leaves it half written, for example after R3 writes a new tooling report:
+
+```bash
+jq --arg report "reports/tooling-$ATTEMPT.txt" '.tooling.report = $report' "$RUN_DIR/state.json" \
+  > "$RUN_DIR/state.json.new"
+mv "$RUN_DIR/state.json.new" "$RUN_DIR/state.json"
+```
+
+This is the checkpoint of a rehearsal run after D4, in which a second session resumed the run and published:
+
+```json
+{
+  "schema": "clean-cut-migration-state/v1",
+  "run_id": "20260414T0930Z-rehearsal",
+  "mode": "rehearsal",
+  "phase": "publication",
+  "status": "done",
+  "paths": {
+    "tooling": "/srv/migration/clean-cut-migration-tools",
+    "run_dir": "/srv/migration/clean-cut-migration-tools/gh-to-gh-propagation/.migration-runs/20260414T0930Z-rehearsal"
+  },
+  "tooling": {
+    "commit": "4f2a9c1e7b3d5f6a8c0e2b4d6f8a1c3e5b7d9f0a",
+    "report": "reports/tooling-2.txt"
+  },
+  "repositories": {
+    "source": {"host": "github.com", "repository": "octo-org/legacy-app", "id": 123456789, "clone_url": "https://github.com/octo-org/legacy-app.git"},
+    "target": {"host": "example.ghe.com", "repository": "octo-org/legacy-app-rehearsal", "id": 4821, "clone_url": "https://example.ghe.com/octo-org/legacy-app-rehearsal.git"}
+  },
+  "owners": {"freeze": "@source-owner", "backup": "@backup-owner", "rollback": "@rollback-owner", "configuration": "@config-owner"},
+  "acceptance": {
+    "size_metric": "rev-list --disk-usage",
+    "size_threshold": "<= 500 MiB",
+    "backup_destination": "backup-vault/legacy-app/20260414",
+    "checks": ["CI build-and-test on both branches", "Staging deployment from the base branch"]
+  },
+  "approvals": [
+    {"gate": "A5", "approver": "@target-owner", "scope": "Create example.ghe.com/octo-org/legacy-app-rehearsal as private and disable its Actions", "reference": "CHG-1234", "utc": "2026-04-14T10:05:00Z"},
+    {"gate": "C1", "approver": "@source-owner", "scope": "Build from reports/inspect-1.txt", "reference": "CHG-1234", "utc": "2026-04-14T11:40:00Z"},
+    {"gate": "D2", "approver": "@target-owner", "scope": "Publish lean-baseline-manifest.json to target ID 4821", "reference": "CHG-1234", "utc": "2026-04-14T13:55:00Z"}
+  ],
+  "blockers": [
+    {"step": "A10", "cause": "An enterprise ruleset requires signed commits on all branches", "owner": "@migration-operator", "resolution": "Set signing.required to true and configured an SSH signing key before C2", "status": "resolved"}
+  ],
+  "evidence": {
+    "static": [
+      {"step": "B8", "report": "reports/inspect-1.txt", "exit_code": 0},
+      {"step": "D3", "report": "logs/D3-2-20260414T140512Z.log", "exit_code": 0},
+      {"step": "D4", "report": "reports/verify-2.json", "exit_code": 0}
+    ],
+    "live": []
+  }
+}
+```
 
 ### Journal events
 
 `journal.py` appends one JSON object per line to `journal.jsonl`, with `phase`, `actor`, `action`, `attempt`, `event`, `run` and `utc`, plus `reference` and `exit_code` when given. It never rewrites a line, so correct a mistake with a new event.
 
-Name the phases `intake` (S1 to S4), `preparation` (stage A), `capture` (B), `construction` (C), `publication` (D), `configuration` (E1 to E5), `acceptance` (E6 to E8), `cutover` (E9), `archival` (E10 and E11) and `rollback`. Resume and failure steps keep the phase of the step they continue. Raise `ATTEMPT` for each retry and each resumed session, and never reuse a number within a run, because report names include it.
+Name the phases `intake` (S1 to S4), `preparation` (stage A), `capture` (B), `construction` (C), `publication` (D), `configuration` (E1 to E5), `acceptance` (E6 to E8), `cutover` (E9), `archival` (E10 and E11) and `rollback` (E12 and X1 to X11). Resume and failure steps keep the phase of the step they continue. Raise `ATTEMPT` for each retry and each resumed session, and never reuse a number within a run, because report names include it.
 
 | Event | When | `--reference` |
 |---|---|---|

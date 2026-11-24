@@ -401,7 +401,7 @@ Run `recreate-config.sh` (§8) without `--apply`, review its inventory and envir
 
 ### 6.9 Rehearse and measure
 
-Run the local test suite (§17) on the operator machine first. Then repeat the exact steps in an isolated test organization or repository on the real source and target hosts, including a rollback rehearsal (§14). Only that hosted rehearsal tests real permissions, rulesets, API versions and LFS endpoints. Save before and after clone sizes, object counts, ref inventories, script output and reports, parity output, CI results, merge tests, owner sign-offs, and command and API errors. Screenshots and a successful push do not count as acceptance evidence.
+Run the local test suite (§17) on the operator machine first. Then repeat the exact steps in an isolated test organization or repository on the real source and target hosts, including a rollback rehearsal (§14 and playbook step [E12](OPERATOR-PLAYBOOK.md#e12-rehearse-the-rollback-only-in-rehearsal-mode)). Only that hosted rehearsal tests real permissions, rulesets, API versions and LFS endpoints. Save before and after clone sizes, object counts, ref inventories, script output and reports, parity output, CI results, merge tests, owner sign-offs, and command and API errors. Screenshots and a successful push do not count as acceptance evidence.
 
 ## 7. GitHub configuration and metadata
 
@@ -826,15 +826,13 @@ Push rulesets block pushes to a private or internal repository and its whole for
 
 The rollback artifact set holds the verified source mirror and LFS backup, source and target ref inventories, the baseline manifest, a target mirror, the configuration inventory and parity report, approvals, the integration change list and tested rollback commands. Secrets stay in the approved secret manager, and the rollback record contains no secret values.
 
+Playbook steps [X1 to X11](OPERATOR-PLAYBOOK.md#roll-back-a-migration) carry out each case and build the artifact set.
+
 ### Rollback rehearsal
 
-Rehearse rollback during §6.9, on the rehearsal repositories:
+Rehearse the rollback during §6.9, on the rehearsal repositories, with playbook step [E12](OPERATOR-PLAYBOOK.md#e12-rehearse-the-rollback-only-in-rehearsal-mode). The rehearsal first pushes a distinct target-only commit to each target branch, as developers would after cutover. It then runs the rollback for the case it reached: it blocks target writes, preserves the target, switches a test clone and a test CI job back to the source, and ports each target-only change to its source ref with reviewed patches or cherry-picks. The manifest maps each branch to its ref (`source.main.branch` to `source.main.ref`, `source.maintenance.branch` to `source.maintenance.ref`), and the owner names the destination when a frozen ref is not a writable branch. Synthetic history stays out of the source.
 
-1. Publish the rehearsal target, apply its configuration, and push a distinct target-only commit to each approved target branch, as developers would after cutover.
-2. Block target writes, record both target branch tips, and switch a test clone and a test CI job back to the source. Port each target-only change to its source branch using the manifest mapping (`source.main.branch` to `source.main.ref`, `source.maintenance.branch` to `source.maintenance.ref`); if a frozen ref is not a writable branch, have the owner confirm the destination. Use reviewed patches or cherry-picks, record old and new commit IDs, and keep synthetic history out of the source.
-3. Confirm that both source branches contain their reconciled changes, and build and deploy again with the original configuration and credentials.
-4. Delete and recreate the rehearsal target. Step 2 moved the rehearsal source, so build a new manifest from its current tips (`publish-baseline.sh` stops on drift), publish again and run `verify-lean-repo.sh`.
-5. Record each step's duration and exact commands in the rollback artifact set.
+The rehearsal passes when both source branches contain their ported changes and build and deploy with the original configuration and credentials, and when the rehearsal target can be deleted, recreated and published again. The porting moved the rehearsal source, and `publish-baseline.sh` stops on drift, so the new publication needs a new manifest from the current source tips and a fresh `verify-lean-repo.sh` run. The duration of each step goes into the rollback artifact set, which production planning uses for the rollback window.
 
 ## 15. Acceptance checklist
 

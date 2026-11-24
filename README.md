@@ -10,10 +10,10 @@ Move active development of a large GitHub repository to a new, lean repository, 
 
 ## Choose an interface
 
-| Interface | Start a rehearsal | Resume or hand off |
-|---|---|---|
-| [Operator playbook](gh-to-gh-propagation/OPERATOR-PLAYBOOK.md) | Start at [step S1](gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#start-a-run) and run each numbered step's Bash commands against an approved disposable target. No agent is needed. | Open the existing run directory and follow [steps R1 to R5](gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#resume-a-run-or-switch-interfaces). |
-| [Agent skill](.github/skills/clean-cut-migration/SKILL.md) | In this checkout, ask Copilot to rehearse a clean-cut migration, then supply the inputs and approve each gate. | Ask Copilot to resume the migration and give it the run directory. |
+| Interface | Start a rehearsal | Resume or hand off | Roll back |
+|---|---|---|---|
+| [Operator playbook](gh-to-gh-propagation/OPERATOR-PLAYBOOK.md) | Start at [step S1](gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#start-a-run) and run each numbered step's Bash commands against an approved disposable target. No agent is needed. | Open the existing run directory and follow [steps R1 to R5](gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#resume-a-run-or-switch-interfaces). | Load the run with steps R1 to R5, then follow [steps X1 to X11](gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#roll-back-a-migration). |
+| [Agent skill](.github/skills/clean-cut-migration/SKILL.md) | In this checkout, ask Copilot to rehearse a clean-cut migration, then supply the inputs and approve each gate. | Ask Copilot to resume the migration and give it the run directory. | Ask Copilot to roll back the migration and give it the run directory. |
 
 Both interfaces keep the inputs, checkpoint, journal and reports in the same run directory, `gh-to-gh-propagation/.migration-runs/<run-id>/`, so a run can switch between them. To hand over, share the run directory's location; never share credentials or secret values. The skill follows the playbook's steps, so the two are [maintained together](gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#playbook-and-skill).
 
