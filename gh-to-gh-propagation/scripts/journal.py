@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Append one operator-supplied, non-secret event to a serial migration run."""
+"""Append one non-secret operator event to the journal.jsonl of a migration run."""
 
 import argparse
 import json
@@ -22,7 +22,8 @@ def main():
     parser.add_argument("--attempt", required=True, type=int)
     parser.add_argument("--event", required=True, choices=(
         "intent", "pass", "fail", "blocked", "decision", "approval", "resume", "handoff"))
-    parser.add_argument("--reference", type=label, help="non-secret approval, blocker or evidence reference")
+    parser.add_argument("--reference", type=label, help="non-secret approval, blocker or evidence reference; required for decision, "
+                        "approval, blocked, resume and handoff events")
     parser.add_argument("--exit-code", type=int)
     args = parser.parse_args()
     if args.attempt < 1:

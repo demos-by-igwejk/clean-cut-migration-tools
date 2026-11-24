@@ -12,16 +12,22 @@ Usage: verify-lean-repo.sh --manifest FILE --repo MIRROR.git [--lfs-url URL] \
 --lfs-url is the target LFS endpoint (for example https://HOST/OWNER/REPO.git/info/lfs);
   it is required when the baseline uses Git LFS and is forced in a temporary clone so a
   committed .lfsconfig cannot redirect the check to the archive.
---source-commits is a file of all source commit IDs, generated in the source mirror
-  without the construction refs: git rev-list --exclude='refs/migration/*' --all.
+--source-commits is a file of every source commit's full ID, one per line, generated
+  in the source mirror without the construction refs:
+  git rev-list --exclude='refs/migration/*' --all (adjust the pattern if build used
+  another --ref-prefix).
   Without it, overlap is checked only for the manifest's source commits.
---archive-reference is literal text that must not appear (for example the archive
-  repository's OWNER/REPO or URL); repeat it for several values.
+--archive-reference is literal text to search for in the branch tips (for example the
+  archive repository's OWNER/REPO or URL); repeat it for several values.
+--submodules-reviewed records that owners reviewed the submodules and turns those
+  review items into passes.
+--report writes a JSON report and refuses to overwrite an existing file.
 
-Hard failures (exit 1): ref set differs from the manifest; shallow mirror; tree, merge
-base, root, ancestry, or commit-count mismatch; source commits present; a blob above
-100 MiB; LFS pointers invalid or objects missing from the target endpoint, checked for
-every commit with `git lfs fsck`; git-lfs unavailable while LFS is used.
+Hard failures (exit 1): object format or ref set differs from the manifest; shallow
+mirror; a manifest commit is missing; tree, merge base, root, ancestry or commit-count
+mismatch; source commits present; a blob above 100 MiB; LFS in use without git-lfs or
+--lfs-url; LFS objects that fail to download from the target endpoint, or a commit
+that fails `git lfs fsck`; a failed temporary clone or git grep.
 Review items (exit 3 when no hard failure): .lfsconfig endpoint or fetch-filter keys,
 gitlinks or .gitmodules URLs (relative URLs resolve against the new repository),
 archive-reference hits, and a skipped full source-overlap check.

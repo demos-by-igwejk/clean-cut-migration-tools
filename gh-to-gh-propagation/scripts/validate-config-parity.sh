@@ -7,9 +7,9 @@ usage() {
 Usage: validate-config-parity.sh --source OWNER/REPO --target OWNER/REPO \
   --exceptions FILE [--source-host HOST] [--target-host HOST] [--report FILE]
 
-Hosts default to $GH_HOST or github.com. API versions: SOURCE_GH_API_VERSION /
+Hosts default to $GH_HOST or github.com. API versions: SOURCE_GH_API_VERSION and
 TARGET_GH_API_VERSION, else GH_API_VERSION, else 2026-03-10. The report defaults to
-parity-report.json. Read-only apart from writing the report.
+parity-report.json and is overwritten on each run. Read-only apart from the report.
 
 Compared items: repository.<setting>, topics, actions.variables.names,
 actions.variables.value.<NAME> (values never printed), actions.secrets.names-only,
@@ -18,7 +18,10 @@ environment (keyed by lowercase name) actions.environments.<name>.{presence, nam
 wait_timer, deployment_branch_policy, deployment_branch_patterns,
 protection_rule_types, prevent_self_review, custom_protection_rules,
 variables.names, variables.value.<NAME>, secrets.names}.
-An unreadable field is "unknown" for that item only and needs unknown_evidence.
+An item is "unknown" when its field is missing or malformed in either response, or
+when an optional endpoint cannot be read (organization variable and secret names, and
+per environment the branch patterns, custom rules, variables and secrets). Only that
+item is affected, and it needs unknown_evidence.
 
 Exceptions file (JSON):
   intentional_differences: {ITEM: {reason, approver, reference, date}}
@@ -28,8 +31,9 @@ status is verified | approved-difference | not-applicable | remediation-pending;
 YYYY-MM-DD. Every required manual category must be present.
 
 Exit codes: 0 all compared items match or are approved, unknowns have evidence, and all
-manual categories are recorded without pending remediation; 1 otherwise; 2 usage, invalid
-exceptions file, or API failure on a core endpoint.
+manual categories are recorded without pending remediation; 1 otherwise; 2 usage, missing
+gh or jq, failed gh authentication, invalid exceptions file, source and target resolving
+to the same repository, or a core API or runtime failure.
 USAGE
 }
 

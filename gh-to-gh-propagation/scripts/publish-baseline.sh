@@ -10,25 +10,28 @@ Usage: publish-baseline.sh --manifest FILE --git-dir DIR --source-url URL --targ
   [--target-lfs-url URL] [--lfsconfig-reviewed] [--max-push-bytes N] [--apply]
 
 Default is preflight only; --apply pushes. Preflight fails closed when:
-  - the manifest, construction refs, commits, or trees disagree;
+  - the manifest, construction refs, commits or trees disagree;
   - the source refs moved since the manifest was built (git ls-remote);
   - the target advertises any ref;
   - the estimated pack exceeds --max-push-bytes (default 2000000000, below
     GitHub's 2 GB push limit) or any blob exceeds 100 MiB;
-  - Git LFS is in use but git-lfs or a target LFS endpoint is unavailable;
+  - the baseline uses Git LFS but git-lfs is missing or the target LFS endpoint
+    cannot be derived (pass --target-lfs-url for non-HTTPS target URLs), or
+    --lfs no is given for trees with LFS attributes;
   - a root .lfsconfig sets an LFS endpoint or fetch filter (--lfsconfig-reviewed
     after owners approve it);
-  - API checks: the target is archived, GitHub Actions is enabled on the target
+  - API checks: the target is archived or its archived state is unknown, GitHub
+    Actions on the target is enabled or its state is unknown
     (--allow-actions-enabled to override with approval), active branch rules exist
     (--rules-reviewed after review), or required_signatures applies to unsigned commits.
 The target URL must be a canonical HTTPS or SSH clone URL of the API-checked
 repository. Redirects and Git URL rewrites affecting that URL are rejected.
 --no-api-checks permits only local paths and local file:// URLs.
 
---apply uploads LFS objects with the endpoint pinned to the target (`-c lfs.url`),
-then runs one `git push --atomic` of explicit OID:ref refspecs with empty-ref
-leases (create only), then requires the
-target's advertised refs to equal the manifest exactly.
+--apply uploads LFS objects with lfs.url and lfs.pushurl pinned to the target,
+rechecks the source refs and the target's emptiness, runs one `git push --atomic`
+of explicit OID:ref refspecs with empty-ref leases (create only), and then requires
+the target's advertised refs to equal the manifest exactly.
 
 Environment: TARGET_GH_API_VERSION or GH_API_VERSION (default 2026-03-10).
 Exit codes: 0 preflight passed (and push verified with --apply); 1 failure; 2 usage.

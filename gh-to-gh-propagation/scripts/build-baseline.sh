@@ -17,17 +17,21 @@ Branch options (both target names required for inspect and build):
   --main-ref REF             base source ref (default refs/heads/<base-branch>)
   --maint-ref REF            development source ref (default refs/heads/<development-branch>)
 
-inspect is read-only. It prints KEY=VALUE lines: source commits/trees, merge bases,
-the tip relation, object format, and blob-size statistics for the selected trees.
+Both subcommands refuse shallow repositories and info/grafts, and ignore
+replacement refs (GIT_NO_REPLACE_OBJECTS=1).
+
+inspect is read-only. It prints KEY=VALUE lines: source commits and trees, merge
+bases, the tip relation, object format and blob-size statistics for the selected
+trees. It exits 1 when the tips have no merge base or more than one.
 
 build re-resolves the source refs and fails if they differ from the approved full
-commit IDs (drift). It refuses shallow repositories and info/grafts, ignores
-replacement refs (GIT_NO_REPLACE_OBJECTS=1), requires exactly one best merge base,
-validates trees, merge base, and ancestry before creating refs, creates the three
-construction refs atomically (never overwriting), and writes a JSON manifest.
---main-tree/--maint-tree/--base-tree substitute owner-approved cleaned trees; the
-source trees are still recorded. Identity comes from GIT_AUTHOR_*/GIT_COMMITTER_*
-or Git config. --sign uses the configured signing key; --signing-key passes -S<KEY>.
+commit IDs (drift). It requires exactly one best merge base, validates trees, merge
+base and ancestry before creating refs, creates the three construction refs
+atomically (never overwriting) and writes a JSON manifest. --main-tree (base
+branch), --maint-tree (development branch) and --base-tree (synthetic merge base)
+substitute owner-approved cleaned trees; the source trees are still recorded.
+Identity comes from the GIT_AUTHOR_* and GIT_COMMITTER_* variables or Git config.
+--sign uses the configured signing key; --signing-key passes -S<KEY>.
 
 Exit codes: 0 success; 1 stop condition or validation failure; 2 usage error.
 USAGE

@@ -1,10 +1,14 @@
 # Manual operator playbook
 
-Use this playbook from the tooling checkout, with or without an agent. The [technical guide](README.md) explains the graph, checks, and acceptance criteria. These are staged Bash commands, **not one script to run from top to bottom**. Record approvals from the accountable owners. Stop on failure or uncertainty; do not execute placeholders literally.
+This is the step-by-step procedure for a clean-cut migration. Follow it by hand or alongside the [agent skill](../.github/skills/clean-cut-migration/SKILL.md); both use the same run directory, journal and checkpoint. The [technical guide](README.md) explains the design and what each check proves.
+
+Run the commands one stage at a time from the tooling checkout. Each **Gate** needs the accountable owner's approval before you continue. Replace every placeholder with an approved value, and stop at any failure or doubt; [recovery and resume](#recovery-and-resume) covers what to do next.
 
 ## Open or resume a run
 
-For a new run, agree on rehearsal (disposable target) or production, an operator, a change reference, and a unique run ID. Set `RUN_ID` to a new single directory name and `ACTOR` to the operator. Initialize before discovery or any remote operation:
+### Open a new run
+
+Agree on the mode (a rehearsal against a disposable target, or production), the operator, the change reference and a unique run ID. Set `RUN_ID` to a new single directory name and `ACTOR` to the operator, then open the run before any discovery or remote operation:
 
 ```bash
 set -Eeuo pipefail
@@ -27,37 +31,25 @@ jq -n --arg id "$RUN_ID" '{schema:"clean-cut-migration-state/v1",run_id:$id,phas
 journal --event pass --action "Opened run and initialized checkpoint" --reference state.json
 ```
 
-Fill `inputs.json` with the intended mode, explicit hosts and repositories, intended target visibility, **both** target branch names, optional full source refs, identities, API versions, signing requirements, size threshold, and rehearsal reference. The base branch is the target's intended GitHub default; development is the other retained line. `main` and `26A` are examples, not defaults. Record freeze/backup/rollback owners and acceptance checks in `state.json`. Inputs express intent, not approval. Keep evidence private; the ignored directory is neither encrypted nor a durable backup.
+Fill in `inputs.json`:
 
-For **resume, rollback, or switching interfaces**, use the original `RUN_DIR`; do not run the creation block, copy templates again, or reinitialize files. Set `ROOT`, `SCRIPTS`, `ACTOR`, `PHASE` and a new positive `ATTEMPT`; define `journal` as above. Read the checkpoint, journal, inputs, manifest and last numbered reports. Verify repository IDs, live refs/settings, script hashes and outstanding decisions. A missing result after an intent means the outcome is unknown. Use the recovery table below. Append a `resume` or `handoff` event referencing the checkpoint; for a v1 run without a journal, start it now and reference existing evidence without inventing earlier entries. Obtain fresh approval for the next remote mutation.
+- the mode, the source and target hosts and repositories, and the intended target visibility;
+- both target branch names: `base` becomes the target's default branch and `development` is the other retained line;
+- `source_base_ref` and `source_development_ref`, when the source refs are not `refs/heads/<name>`;
+- the operator, approval reference, commit identity and API versions;
+- the signing requirement, push-size limit, size acceptance metric and threshold, and rehearsal evidence reference.
 
-## Command and evidence discipline
+Change `exceptions_file` only when the configuration evidence is not in the run directory's `config-exceptions.json`.
 
-Run commands from the tooling checkout, not from a source or target working tree. Resolve absolute paths once and retain them in the run state. Shell-tool calls may start fresh processes: repeat the validated setup in every call rather than assuming variables, functions, working directories, or exports persist.
+`main` and `26A` are example names; the scripts have no default branch names. Source refs must point directly at commits, so use branches or lightweight tags. `publish-baseline.sh` compares the advertised ref value, which for an annotated tag is the tag object, so an annotated tag always reports source drift.
 
-Use Bash with `set -Eeuo pipefail`, `umask 077`, `GIT_NO_REPLACE_OBJECTS=1`, and no tracing. Pass secrets only through the existing credential mechanisms, not command arguments. Do not set global Git identity or rewrite credentials.
+Record the freeze, backup and rollback owners and the acceptance checks in `state.json`. Inputs record intent; every action, including `create_if_missing` and `archive_source_after_acceptance`, still needs approval at its gate.
 
-Before each command, record its stage, non-secret arguments, and intended destination. Capture its exit code and non-secret result afterward. Use new numbered logs and reports per attempt. For expected nonzero results, capture the status explicitly, inspect it, and stop the phase if needed; never append `|| true` to make a failed step look successful. If piping through `tee`, retain `pipefail` and the script's actual exit status. Never call publication/configuration scripts in a loop that automatically retries failures.
+Keep the run directory private. Git ignores it, but it is not encrypted and is not a durable backup.
 
-**Every phase below uses the journal.** Set `PHASE` and `ATTEMPT` for that phase, append `intent` before acting, and `pass`, `fail`, or `blocked` afterward with the exit code when known and a numbered evidence reference. Use a short action description, not a pasted command or transcript. Record each owner's `decision` or `approval` with its exact scope and reference before the action, including actions outside the CLI. Keep `state.json` current with mode, phase/status (`pending`, `in_progress`, `blocked`, `done`), identities/IDs, script revision/hashes, approvals, outstanding blockers, and artifact paths. The journal preserves chronology; the checkpoint supports handoff. Do not edit past events; append a correction. Stop if evidence cannot be written; if the action already ran, reconcile before trying it again.
+### Load the inputs in every shell
 
-Example pattern, after setting up the branch arguments and acquiring the construction mirror:
-
-```bash
-PHASE=capture
-report="reports/inspect-$ATTEMPT.txt"
-[[ ! -e "$RUN_DIR/$report" ]]
-journal --event intent --action "Inspect frozen source refs" --reference "$report"
-if bash "$SCRIPTS/build-baseline.sh" inspect --git-dir "$CONSTRUCTION" "${BRANCH_ARGS[@]}" > "$RUN_DIR/$report"; then
-  journal --event pass --action "Inspected frozen refs" --exit-code 0 --reference "$report"
-else
-  rc=$?
-  journal --event blocked --action "Source inspection failed" --exit-code "$rc" --reference "$report"
-  exit "$rc"
-fi
-```
-
-Example setup after the operator has selected paths and filled the input file:
+Each shell-tool call can start a fresh process, so variables, functions and the working directory do not carry over. Start every call with this block, using approved path overrides where supplied:
 
 ```bash
 set -Eeuo pipefail
@@ -65,7 +57,8 @@ umask 077
 export GIT_NO_REPLACE_OBJECTS=1
 ROOT=$(git rev-parse --show-toplevel)
 SCRIPTS="$ROOT/gh-to-gh-propagation/scripts"
-: "${RUN_DIR:?use the approved run directory}"
+: "${RUN_DIR:?use the approved run directory}" "${ACTOR:?set the operator}"
+journal() { python3 "$SCRIPTS/journal.py" --run-dir "$RUN_DIR" --actor "$ACTOR" --phase "$PHASE" --attempt "$ATTEMPT" "$@"; }
 INPUTS=${INPUTS:-"$RUN_DIR/inputs.json"}
 SOURCE_HOST=$(jq -er '.source.host' "$INPUTS")
 SOURCE_REPO=$(jq -er '.source.repository' "$INPUTS")
@@ -88,15 +81,64 @@ BRANCH_ARGS=(--base-branch "$BASE_BRANCH" --development-branch "$DEV_BRANCH"
   --main-ref "$BASE_REF" --maint-ref "$DEV_REF")
 ```
 
-Replace the example paths with approved overrides when supplied. Validate the JSON types and required nonempty fields **before** this setup; `jq -e` alone does not reject an empty string. Validate branch/ref names with `git check-ref-format`, disallow URL credentials and query strings, and reject input fields intended as arbitrary command fragments. A JSON boolean such as `create_if_missing` or `archive_source_after_acceptance` expresses intent, not authorization.
+Before the first run of this block, validate `inputs.json`:
 
-The templates intentionally contain blanks. Fill real operator/owner/reference/date values; do not substitute dummy approval evidence. Use `YYYY-MM-DD` dates in configuration evidence. Resolve relative exception paths against `RUN_DIR`, not the caller's working directory.
+- Check the JSON types and that every required field is filled in. `jq -e` alone accepts an empty string.
+- Branch and ref names must pass `git check-ref-format`.
+- Hosts and repositories must not contain credentials or query strings, and no field may hold command text.
 
-## A. Tooling, authentication, and target preparation
+The templates start with blank fields. Fill in real operator, owner, reference and date values; never use placeholder approval evidence. Configuration evidence uses `YYYY-MM-DD` dates. Resolve a relative `exceptions_file` path against `$RUN_DIR`.
 
-Start with the [prerequisite blocker checklist](README.md#publication-blockers-check-before-construction). For a planned target, review intended organization/enterprise controls and integrations before requesting creation. **Gate: target preparation.** Record operator mode, canonical source identity, target host/name, intended visibility, permission to create or use the empty target, and permission to disable Actions. Verify actual target state below, including effective rules for both branches, before capture/construction. A denied or unreadable check is not a pass.
+### Resume a run or switch interfaces
 
-Check `git`, Bash, `gh`, `jq`, Python 3, and Git LFS when used. Check signing tooling if signatures are required. If a tool is absent, report the prerequisite and request installation approval rather than silently skipping its checks.
+Use the original `RUN_DIR`. Skip the opening block: do not copy the templates again or reinitialize any file.
+
+1. Set `RUN_DIR`, `ACTOR`, `PHASE` and a new `ATTEMPT` number, then run the block above.
+2. Read `state.json`, the journal, the inputs, the manifest and the latest numbered reports.
+3. Compare repository IDs, live refs and settings, script hashes and open decisions with the record. An `intent` without a recorded result means the outcome is unknown; reconcile it with the [recovery table](#recovery-and-resume).
+4. Append a `resume` or `handoff` event that references `state.json`. A v1 run that has no journal starts one now and references the existing evidence, without back-filling earlier events.
+5. Get fresh approval before the next remote change.
+
+## Command and evidence discipline
+
+These rules apply to every stage.
+
+- Run commands from the tooling checkout, never from a source or target working tree. Resolve absolute paths once and record them in `state.json`.
+- Use Bash with `set -Eeuo pipefail`, `umask 077` and `GIT_NO_REPLACE_OBJECTS=1`, and leave tracing off.
+- Pass credentials only through `gh` and Git credential helpers, never as command arguments. Leave the global Git identity and credential settings unchanged.
+- Set `PHASE` and `ATTEMPT` for the stage. Before each command, journal an `intent` with its stage, non-secret arguments and destination. Afterwards, journal `pass`, `fail` or `blocked` with the exit code and a numbered evidence reference.
+- Write each attempt's logs and reports to new numbered files.
+- When a nonzero exit is possible, capture the status, inspect it and stop the phase if needed. Never append `|| true`. If you pipe through `tee`, keep `pipefail` and the script's own exit status.
+- Never run the publication or configuration scripts in a loop that retries failures.
+- Journal each owner's `decision` or `approval`, with its exact scope and reference, before the action it covers, including actions taken outside the CLI.
+- Keep journal actions short. Do not paste commands or transcripts.
+- Keep `state.json` current: mode, phase and status (`pending`, `in_progress`, `blocked`, `done`), identities and IDs, script revision and hashes, approvals, open blockers and artifact paths.
+- Never edit past journal events; append a correction instead.
+- If evidence cannot be written, stop. If the action already ran, reconcile its result before trying again.
+
+The journal keeps the chronology, and `state.json` is the checkpoint for handoff. The pattern for one step, here inspecting the frozen source:
+
+```bash
+PHASE=capture
+report="reports/inspect-$ATTEMPT.txt"
+[[ ! -e "$RUN_DIR/$report" ]]
+journal --event intent --action "Inspect frozen source refs" --reference "$report"
+if bash "$SCRIPTS/build-baseline.sh" inspect --git-dir "$CONSTRUCTION" "${BRANCH_ARGS[@]}" > "$RUN_DIR/$report"; then
+  journal --event pass --action "Inspected frozen refs" --exit-code 0 --reference "$report"
+else
+  rc=$?
+  journal --event blocked --action "Source inspection failed" --exit-code "$rc" --reference "$report"
+  exit "$rc"
+fi
+```
+
+## A. Tooling, authentication and target preparation
+
+Work through the [publication blocker checklist](README.md#publication-blockers-check-before-construction) from this stage on. For a target that does not exist yet, review the intended organization and enterprise controls and integrations before asking for it to be created.
+
+**Gate: target preparation.** Record the operator mode, the canonical source identity, the target host and name, the intended visibility, and permission to create or use the empty target and to disable its Actions. Verify the actual target state below, including the rules for both branches, before capture. A denied, unreadable or inconclusive check is a blocker, never a pass.
+
+Check `git`, Bash, `gh`, `jq` and Python 3, plus Git LFS when the source uses it and signing tools when signatures are required. If a tool is missing, report it and ask for approval to install it; do not skip the checks that need it.
 
 ```bash
 git --version
@@ -107,9 +149,9 @@ gh auth status --hostname "$TARGET_HOST"
 python3 -m unittest discover -s "$ROOT/gh-to-gh-propagation/tests" -v
 ```
 
-Do not capture credential/debug output. If authentication fails, ask the operator to authenticate securely for that host and repeat the check. Confirm API versions through successful read-only calls and host documentation; do not silently downgrade an unsupported API or reinterpret missing fields as defaults.
+Keep credential and debug output out of the evidence. If authentication fails, have the operator sign in to that host securely and repeat the check. Confirm each API version with a successful read-only call and the host's documentation. Never fall back to another API version or read a missing field as a default.
 
-Read source identity, then read target identity if it exists:
+Read the source identity, then the target identity if the target exists:
 
 ```bash
 gh api --hostname "$SOURCE_HOST" -H "X-GitHub-Api-Version: $SOURCE_GH_API_VERSION" \
@@ -122,9 +164,15 @@ gh api --hostname "$TARGET_HOST" -H "X-GitHub-Api-Version: $TARGET_GH_API_VERSIO
   > "$RUN_DIR/target-identity.json"
 ```
 
-If target lookup fails, stop and resolve access/existence before proceeding. After explicit creation approval, use the installed `gh repo create --help` and create the approved `OWNER/REPO` with `GH_HOST="$TARGET_HOST"`, the approved visibility, and no README, license, `.gitignore`, `--source`, `--push`, or `--clone`. For a private target the command is `GH_HOST="$TARGET_HOST" gh repo create "$TARGET_REPO" --private`. Reread its identity and validate the resolved host/path, repository ID, visibility, active state, and emptiness.
+If the target lookup fails, stop and resolve access or existence first. To create the target after approval, check `gh repo create --help` for the installed version, then create the approved `OWNER/REPO` with `GH_HOST="$TARGET_HOST"` and the approved visibility. Leave out README, license and `.gitignore` options, `--source`, `--push` and `--clone`. For a private target:
 
-After both identities are validated, load canonical HTTPS clone URLs for subsequent steps:
+```bash
+GH_HOST="$TARGET_HOST" gh repo create "$TARGET_REPO" --private
+```
+
+Read the target identity again and confirm its host and path, repository ID, visibility, active state and emptiness.
+
+Once both identities are confirmed, load the canonical HTTPS clone URLs. Repeat these two assignments in every later shell.
 
 ```bash
 SOURCE_URL=$(jq -er '.clone_url' "$RUN_DIR/source-identity.json")
@@ -132,7 +180,7 @@ TARGET_URL=$(jq -er '.clone_url' "$RUN_DIR/target-identity.json")
 git ls-remote "$TARGET_URL"
 ```
 
-Only a **successful** empty ref listing proves that no refs are advertised. Any output or error blocks new publication. Save target Actions permissions read-only, then after target-preparation approval disable Actions and confirm:
+Only a successful listing with no output shows that the target has no refs. Any output or error blocks publication. Save the Actions permissions, then, with target-preparation approval, disable Actions and confirm that the last command prints `false`:
 
 ```bash
 gh api --hostname "$TARGET_HOST" -H "X-GitHub-Api-Version: $TARGET_GH_API_VERSION" \
@@ -143,11 +191,22 @@ gh api --hostname "$TARGET_HOST" -H "X-GitHub-Api-Version: $TARGET_GH_API_VERSIO
   "repos/$TARGET_REPO/actions/permissions" --jq '.enabled'
 ```
 
-Require `false`. Run the two-branch read-only rules query in the prerequisite checklist, record rule/push-policy dispositions and resolve any signing requirement before building. Organization integrations need owner review separately; Actions being disabled does not disable them.
+Read the active rules for both branch names. The endpoint answers for branches that do not exist yet:
+
+```bash
+for branch in "$BASE_BRANCH" "$DEV_BRANCH"; do
+  encoded=$(jq -rn --arg name "$branch" '$name | @uri')
+  gh api --hostname "$TARGET_HOST" -H "X-GitHub-Api-Version: $TARGET_GH_API_VERSION" \
+    --paginate "repos/$TARGET_REPO/rules/branches/$encoded?per_page=100" \
+    --jq '.[] | {type,ruleset_id,ruleset_source_type,ruleset_source}'
+done > "$RUN_DIR/reports/target-rules-$ATTEMPT.txt"
+```
+
+Empty output does not rule out push rules, required checks or integrations. Review the rule parameters and inherited policy with the responsible administrator, record a disposition for every rule, and resolve any signing requirement before building. Organization apps and webhooks keep working while Actions is disabled, so their owners review them as well.
 
 ## B. Capture the frozen source
 
-Record freeze confirmation and verified backup arrangements. Clone only into fresh paths. A pre-existing path triggers resume handling, not deletion:
+Confirm with the source owner that the freeze is in effect and the backup arrangements are verified, and journal both. Clone only into new paths. If a path already exists, treat the run as a resume; never delete the path.
 
 ```bash
 git clone --mirror "$SOURCE_URL" "$BACKUP"
@@ -158,14 +217,27 @@ git --git-dir="$CONSTRUCTION" fsck --full
 diff -u \
   <(git --git-dir="$BACKUP" for-each-ref --format='%(refname) %(objectname)' | sort) \
   <(git --git-dir="$CONSTRUCTION" for-each-ref --format='%(refname) %(objectname)' | sort)
-bash "$SCRIPTS/build-baseline.sh" inspect --git-dir "$CONSTRUCTION" "${BRANCH_ARGS[@]}" \
-  > "$RUN_DIR/baseline-inspect.txt"
-bash "$SCRIPTS/rank-blobs.sh" --git-dir "$BACKUP" --limit 50
 ```
 
-Do not parse a failed inspection. Read `KEY=VALUE` output as data, never `source` it. The source commit list must come from the backup before any construction refs exist.
+The commit list comes from the backup, which never receives construction refs, so it holds only source commits.
 
-Determine LFS usage across archived history, not just the tips. If LFS is used, confirm the approved source endpoint and account for `.lfsconfig`/Git-config overrides. With `SOURCE_LFS_URL` set to that reviewed, credential-free endpoint:
+Inventory the source refs:
+
+```bash
+git ls-remote --refs "$SOURCE_URL" > "$RUN_DIR/reports/source-refs-$ATTEMPT.txt"
+git ls-remote "$SOURCE_URL" 'refs/pull/*' > "$RUN_DIR/reports/source-pull-refs-$ATTEMPT.txt"
+git --git-dir="$BACKUP" for-each-ref \
+  --format='%(refname) %(objectname) %(objecttype) %(subject)' \
+  > "$RUN_DIR/reports/source-backup-refs-$ATTEMPT.txt"
+```
+
+List the Git LFS files across the archive's whole history, not only the tips:
+
+```bash
+git --git-dir="$BACKUP" lfs ls-files --all --size > "$RUN_DIR/reports/source-lfs-files-$ATTEMPT.txt"
+```
+
+If there are any, confirm the approved source LFS endpoint, account for `.lfsconfig` and Git config overrides, set `SOURCE_LFS_URL` to that reviewed, credential-free endpoint, and fetch the payloads:
 
 ```bash
 git --git-dir="$BACKUP" -c lfs.url="$SOURCE_LFS_URL" -c remote.origin.lfsurl="$SOURCE_LFS_URL" \
@@ -174,11 +246,54 @@ git --git-dir="$CONSTRUCTION" -c lfs.url="$SOURCE_LFS_URL" -c remote.origin.lfsu
   lfs fetch --all origin
 ```
 
-Record successful payload backup and recovery verification, and the controlled durable backup location. Do not claim a local mirror is an immutable off-host backup or a backup of all platform metadata. Inspect selected trees, gitlinks, archive references, and retained sizes as described in runbook sections 6.2-6.4.
+Journal the successful payload backup, the recovery check and the location of the durable backup. A local mirror is neither an immutable off-host backup nor a backup of GitHub metadata.
+
+Measure the archive. Add `(cd "$BACKUP" && git-sizer --verbose)` if `git-sizer` is installed. To list objects that no ref reaches, run `git --git-dir="$BACKUP" fsck --full --no-reflogs --unreachable`; the result is diagnostic, so delete nothing.
+
+```bash
+{
+  git --git-dir="$BACKUP" count-objects -vH
+  git --git-dir="$BACKUP" rev-list --objects --all --disk-usage
+} > "$RUN_DIR/reports/source-size-$ATTEMPT.txt"
+bash "$SCRIPTS/rank-blobs.sh" --git-dir "$BACKUP" --limit 50 > "$RUN_DIR/reports/source-blobs-$ATTEMPT.txt"
+```
+
+Inspect the source tips with the journal pattern in [command and evidence discipline](#command-and-evidence-discipline). Read its `KEY=VALUE` output as data; never `source` it, and never use the output of a failed inspection.
+
+```bash
+INSPECT="$RUN_DIR/reports/inspect-$ATTEMPT.txt"
+kv() { sed -n "s/^$1=//p" "$INSPECT"; }
+MAIN_SOURCE=$(kv MAIN_SOURCE); MAIN_TREE=$(kv MAIN_TREE)
+MAINT_SOURCE=$(kv MAINT_SOURCE); MAINT_TREE=$(kv MAINT_TREE)
+MERGE_BASE=$(kv MERGE_BASE)
+```
+
+Review the trees that will be published, their largest files and any content that still points at the archive:
+
+```bash
+bash "$SCRIPTS/rank-blobs.sh" --git-dir "$CONSTRUCTION" --limit 50 -- \
+  --no-walk "$MAIN_SOURCE" "$MAINT_SOURCE" "$MERGE_BASE" > "$RUN_DIR/reports/selected-blobs-$ATTEMPT.txt"
+for tree in "$MERGE_BASE^{tree}" "$MAIN_TREE" "$MAINT_TREE"; do
+  git --git-dir="$CONSTRUCTION" ls-tree -r --long "$tree"
+done > "$RUN_DIR/reports/selected-trees-$ATTEMPT.txt"
+for tree in "$MAIN_TREE" "$MAINT_TREE"; do
+  for path in .lfsconfig .gitmodules; do
+    if git --git-dir="$CONSTRUCTION" cat-file -e "$tree:$path" 2>/dev/null; then
+      git --git-dir="$CONSTRUCTION" show "$tree:$path"
+    fi
+  done
+done
+git --git-dir="$CONSTRUCTION" grep -n -F -e "$SOURCE_REPO" "$MAIN_TREE" "$MAINT_TREE" ||
+  { status=$?; test "$status" -eq 1; }
+```
+
+For each large file and each archive reference, the owners decide whether to change it in an approved cleaned tree or keep it. The [technical guide](README.md) explains what to look for in §6.4 and the size limits in §6.2.
 
 ## C. Construct the approved baseline
 
-**Gate: construction.** Record owner approval of the two frozen OIDs, selected trees, ancestry/merge base, size, content overrides, identity and signing choice. Set `MAIN_SOURCE` and `MAINT_SOURCE` to the approved base-line and development-line source commit IDs respectively (legacy script labels). Set the author/committer identity in this shell only:
+**Gate: construction.** The owners approve the two frozen commit IDs, the selected trees, the ancestry and merge base, the measured size, any content overrides, the commit identity and the signing choice. Journal the approval.
+
+Set `MAIN_SOURCE` and `MAINT_SOURCE` to the approved base and development commit IDs; the scripts keep the older `main` and `maint` labels. Set the commit identity in this shell only, then build:
 
 ```bash
 GIT_AUTHOR_NAME=$(jq -er '.commit_identity.name' "$INPUTS")
@@ -193,13 +308,30 @@ bash "$SCRIPTS/build-baseline.sh" build --git-dir "$CONSTRUCTION" "${BRANCH_ARGS
   --approval "$APPROVAL" --operator "$OPERATOR" --manifest "$MANIFEST"
 ```
 
-If required, add `--sign` or `--signing-key KEY_REFERENCE`, never private-key contents. Supply approved `--main-tree`, `--maint-tree`, or `--base-tree` overrides only when those tree objects exist in the construction mirror and their differences were reviewed. Record every extra argument; use the actual approved command, not the unsigned/unmodified example above when overrides are required.
+Add `--sign` or `--signing-key KEY_REFERENCE` when signatures are required; pass a key reference, never private-key contents. Add `--main-tree`, `--maint-tree` or `--base-tree` only for approved cleaned trees that exist in the construction mirror and whose differences were reviewed. Journal every extra argument and run the command exactly as approved.
 
-Read the manifest and verify its source OIDs, trees, topology, signing state, and `target_refs` against approval. A build may create construction refs before a manifest write fails; inspect both before retrying.
+Check the manifest's source commit IDs, trees, topology, signing state and `target_refs` against the approval, and look at the new graph:
 
-## D. Preflight, publish, and verify
+```bash
+git --git-dir="$CONSTRUCTION" log --graph --format='%h %s%n%(trailers)' \
+  "refs/migration/heads/$BASE_BRANCH" "refs/migration/heads/$DEV_BRANCH"
+jq . "$MANIFEST"
+```
 
-Build a reviewed argument array; add documented review flags only after the respective approvals:
+`build` creates the construction refs before it writes the manifest. If it fails after that point, inspect both before retrying.
+
+To rebuild before publication, for example after the owners approve a newer source tip, rename the old manifest (`build` will not overwrite it) and delete the construction refs:
+
+```bash
+git --git-dir="$CONSTRUCTION" for-each-ref --format='delete %(refname)' refs/migration/ |
+  git --git-dir="$CONSTRUCTION" update-ref --stdin
+```
+
+This deletes every ref under `refs/migration/`, so first check that the source has none of its own there.
+
+## D. Preflight, publish and verify
+
+Build the publication arguments once and reuse them. The first run is a dry run and changes nothing:
 
 ```bash
 PUBLISH_ARGS=(--manifest "$MANIFEST" --git-dir "$CONSTRUCTION"
@@ -209,15 +341,17 @@ PUBLISH_ARGS=(--manifest "$MANIFEST" --git-dir "$CONSTRUCTION"
 bash "$SCRIPTS/publish-baseline.sh" "${PUBLISH_ARGS[@]}"
 ```
 
-**Gate: publication.** Journal the successful dry-run result and approval tied to the exact manifest, target ID, ref/OID set, Actions state and LFS plan. Use the same reviewed array, including any justified `--rules-reviewed` or `--lfsconfig-reviewed` flag:
+If the dry run stops on active rules or a root `.lfsconfig`, complete the owner review first, then add `--rules-reviewed` or `--lfsconfig-reviewed` to `PUBLISH_ARGS` and run the dry run again.
+
+**Gate: publication.** Journal the passing dry run and the approval, tied to the exact manifest, target ID, refs and commit IDs, Actions state and LFS plan. Then repeat the same arguments with `--apply`:
 
 ```bash
 bash "$SCRIPTS/publish-baseline.sh" "${PUBLISH_ARGS[@]}" --apply
 ```
 
-Do not increase a size limit to evade a platform constraint, remove a failing rule check, or substitute another target URL. A changed manifest or destination invalidates publication approval. Keep source writes frozen for the whole operation.
+Never raise the size limit to get past a platform limit, remove a failing rule check, or switch to another target URL. A changed manifest or destination needs a new publication approval. Keep the source frozen throughout.
 
-After success (or observed exact publication following an interruption), choose an unused mirror path and report name for this attempt:
+After a successful publication, or after an interruption where the target shows exactly the approved refs, verify a fresh mirror. Use a new mirror path and report name for each attempt:
 
 ```bash
 VERIFY_MIRROR="$RUN_DIR/target-verification-$ATTEMPT.git"
@@ -229,20 +363,21 @@ bash "$SCRIPTS/verify-lean-repo.sh" --manifest "$MANIFEST" --repo "$VERIFY_MIRRO
   --archive-reference "$SOURCE_URL" --report "$VERIFY_REPORT"
 ```
 
-The canonical HTTPS URLs returned by GitHub end in `.git`; confirm this before deriving the LFS endpoint. Add `--archive-reference "$SOURCE_REPO"` when source and target names differ. Across hosts, the same `OWNER/REPO` can be valid in both; review hits in context rather than declaring every unqualified occurrence an archive dependency. Never omit source-overlap or LFS verification to get a pass.
+GitHub's canonical HTTPS clone URLs end in `.git`; confirm this before deriving the LFS URL. When the source and target repository names differ, also pass `--archive-reference "$SOURCE_REPO"`. The same `OWNER/REPO` can be valid on two hosts, so review each hit in context. Always pass `--source-commits`, and `--lfs-url` when the baseline uses LFS.
 
-| Verification exit | Required action                                                                                                                            |
-| ----------------- | ------------------------------------------------------------------------------------------------------------------------------------------ |
-| `0`               | Record the pass and proceed to remaining gates.                                                                                            |
-| `1`               | Hard failure; stop publication acceptance. Preserve evidence and resolve the cause.                                                        |
-| `2`               | Fix inputs/prerequisites, then rerun to a new report.                                                                                      |
-| `3`               | Read every review item, obtain owner disposition, remediate where required, and rerun as appropriate. Do not relabel it an automatic pass. |
+| Exit | Action |
+|---|---|
+| `0` | Journal the pass and continue to the remaining gates. |
+| `1` | Hard failure. Stop acceptance, keep the evidence and resolve the cause. |
+| `2` | Fix the inputs or prerequisites, then rerun with a new report name. |
+| `3` | Get an owner disposition for every review item, remediate where required and rerun. Exit `3` is not a pass. |
+| Other | An unexpected command error stopped the script before it wrote a report, for example a malformed `.lfsconfig`. Fix the cause and rerun. |
 
-Review exemptions do not waive hard failures. `--submodules-reviewed` requires actual verification of pinned commits and nested modules without archive credentials. Review items may remain in a report with documented, approved dispositions as permitted by the runbook.
+Review flags never waive a hard failure. Pass `--submodules-reviewed` only after checking the pinned commits and nested modules without archive credentials. A report can keep review items that have documented, approved dispositions (technical guide §10).
 
 ## E. Configuration and final acceptance
 
-Set `EXCEPTIONS` to the resolved input-file override or `$RUN_DIR/config-exceptions.json`. Keep it outside version control.
+Set `EXCEPTIONS` to the approved `exceptions_file` path, or to `$RUN_DIR/config-exceptions.json`, and keep it out of version control. Run the configuration dry run:
 
 ```bash
 CONFIG_ARGS=(--source "$SOURCE_REPO" --target "$TARGET_REPO"
@@ -250,9 +385,9 @@ CONFIG_ARGS=(--source "$SOURCE_REPO" --target "$TARGET_REPO"
 bash "$SCRIPTS/recreate-config.sh" "${CONFIG_ARGS[@]}"
 ```
 
-Read the environment plan as well as the exit code: a dry run can exit `0` with blocked environments. Resolve blockers manually with owners before requesting apply approval. The script's supported settings are a subset, not a complete migration.
+Read the environment plan as well as the exit code, because a dry run can exit `0` with blocked environments. Resolve those with their owners before asking for apply approval. The script copies a limited set of settings (technical guide §8).
 
-For apply, ask the operator for the exact canonical confirmation printed by that script. Set `CONFIRM` to the operator's accepted non-secret response; only then:
+For the apply, ask the operator for the exact confirmation line the script prints and set `CONFIRM` to their response. Then apply and set the default branch:
 
 ```bash
 printf '%s\n' "$CONFIRM" | bash "$SCRIPTS/recreate-config.sh" "${CONFIG_ARGS[@]}" --apply
@@ -263,22 +398,24 @@ actual_default=$(gh api --hostname "$TARGET_HOST" -H "X-GitHub-Api-Version: $TAR
 [[ "$actual_default" == "$BASE_BRANCH" ]]
 ```
 
-Both writes must be within the approved configuration scope. If source and target defaults intentionally differ, record the exact parity finding and owner-approved difference; do not mask an incorrect target default. Keep Actions disabled, and resolve unsupported configuration with the accountable owners. Fill all manual-evidence fields truthfully. The untouched exceptions template is deliberately incomplete and the validator must reject it.
+Both writes must fall within the approved configuration scope. If the source and target default branches are meant to differ, record the parity finding as an owner-approved difference; never hide a wrong target default. Keep Actions disabled and settle unsupported configuration with the accountable owners.
+
+Fill in every manual-evidence field truthfully. The untouched template is incomplete on purpose, and the validator rejects it.
 
 ```bash
 bash "$SCRIPTS/validate-config-parity.sh" "${CONFIG_ARGS[@]}" \
   --exceptions "$EXCEPTIONS" --report "$RUN_DIR/reports/parity-$ATTEMPT.json"
 ```
 
-Parity exits `0` only when compared items are resolved and manual evidence is complete. Exit `1` means unresolved differences, unknowns, or pending/missing manual evidence; exit `2` means invalid inputs or a core API/runtime error. Both stop acceptance.
+Parity exits `0` only when every compared item is resolved and the manual evidence is complete. Exit `1` means unresolved differences or unknowns, or pending or missing manual evidence. Exit `2` means invalid inputs, a missing tool or failed authentication, the same repository on both sides, or a core API or runtime error. Either stops acceptance. The validator overwrites an existing report, so keep a new name for each attempt.
 
-After configuration readiness and explicit controlled-automation approval, enable the approved Actions policy (do not blindly restore a new repository's default permissions), then execute the named CI/deployment checks. Enabling only the switch uses `PUT repos/$TARGET_REPO/actions/permissions` with `-F enabled=true`; allowed-actions, workflow permissions, runners, and environment policy must already have been reviewed. Capture run IDs, outcomes, and environment evidence without secret values. Keep live acceptance evidence distinct from static configuration comparison.
+Once the configuration is ready and controlled automation is approved, apply the approved Actions policy rather than a new repository's defaults, then run the named CI and deployment checks. `PUT repos/$TARGET_REPO/actions/permissions` with `-F enabled=true` turns on only the switch, so review allowed actions, workflow permissions, runners and environment policy first. Record run IDs, outcomes and environment evidence without secret values, and keep this live evidence separate from the static configuration comparison.
 
-Complete runbook sections 10, 14, and 15, including measured size, merges, fresh clones, nested submodules, builds, live automation, and the two-branch rollback rehearsal. Require a final parity pass and no unresolved mandatory gate before cutover approval.
+Complete technical guide §10, §14 and §15: measured size, merges, fresh clones, nested submodules, builds, live automation and the rollback rehearsal on both branches. Cutover approval needs a final parity pass and no open mandatory gate.
 
-**Gate: cutover.** Before routing developers or integrations, journal the owners' go/no-go, manifest, verification and parity reports, live acceptance evidence, source freeze and rollback readiness. If archival is out of scope, record the actual unarchived state, owner and freeze controls.
+**Gate: cutover.** Before routing developers or integrations to the target, journal the owners' go or no-go, the manifest, the verification and parity reports, the live acceptance evidence, the source freeze and rollback readiness. If archival is out of scope, record the source's actual unarchived state, its owner and the freeze controls.
 
-If the agreed scope includes archival, obtain the separate final source-archival approval, recheck source identity and drift, and then:
+If the agreed scope includes archival, get the separate final archival approval and recheck the source identity and drift. Then archive the source and confirm that the last command prints `true`:
 
 ```bash
 gh api --hostname "$SOURCE_HOST" -H "X-GitHub-Api-Version: $SOURCE_GH_API_VERSION" \
@@ -287,20 +424,32 @@ gh api --hostname "$SOURCE_HOST" -H "X-GitHub-Api-Version: $SOURCE_GH_API_VERSIO
   "repos/$SOURCE_REPO" --jq '.archived'
 ```
 
-If archiving, require `true` and verify the target remains active. Never interpret a failed API call as successful archival. End either path with a `handoff` referencing the final checkpoint, archival state and outstanding owner actions; mark the run done only for its accepted scope. Preserve run evidence and backups; do not perform automatic cleanup of repositories or run directories.
+Confirm the target is still active. Treat a failed API call as "not archived" until a read returns `true`.
+
+End either path with a `handoff` that references the final checkpoint, the archival state and any open owner actions, and mark the run done only for its accepted scope. Keep the run evidence and backups; never clean up repositories or run directories automatically.
 
 ## Recovery and resume
 
-At any blocker, stop the phase and journal `blocked` with the observation and evidence; mark the checkpoint blocked. Present compliant options and their effects (including defer/stop), identify who can implement each, and journal the operator's selected `decision`. For example, arrange a trusted signing identity and rebuild, obtain policy-owner guidance on permitted initial branch creation, or choose a newly approved target. Do not change enterprise policy or treat `--rules-reviewed` as a bypass. Obtain scoped approval for each in-scope change, or hand off to the authorized owner and wait for evidence. Re-run the failed check and affected downstream gates in a numbered attempt, compare live refs/settings, journal the result, and resume only when cleared. A changed target or manifest requires fresh publication approval.
+When a check fails or a blocker appears:
 
-| Observed state                                             | Required behavior                                                                                                                                                                                                                                                                                          |
-| ---------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| Clone/capture interrupted                                  | Check which directories are complete, validate refs/objects, and confirm the source freeze. Preserve failed attempts; request a fresh attempt path rather than deleting or mutating the backup.                                                                                                            |
-| Construction refs exist without a valid manifest           | Stop for reconciliation using the runbook. Do not overwrite refs or reconstruct approval from partial output.                                                                                                                                                                                              |
-| Source tips changed after approval                         | Stop. Capture and approve a new baseline in a new attempt; the old manifest is not reusable. If publication occurred, reconcile the published state before any new attempt.                                                                                                                                |
-| Publication returned an error or the connection was lost   | Read target refs successfully and compare with the manifest. No refs: LFS uploads may remain; request retry approval after preflight. Exactly the approved refs/OIDs: verify with a fresh mirror and do not republish. Partial/different refs: stop and preserve evidence; do not force-push or reset.     |
-| Configuration apply failed                                 | Inventory current target state before another apply. Existing environments may be only partly configured and are deliberately preserved by the copier; reconcile them under new approval. Keep Actions disabled.                                                                                           |
-| Verification reports `REVIEW`                              | Record each item's owner and disposition; resolve archive dependencies and incomplete checks. Do not mark the whole phase passed solely because it was not a hard failure.                                                                                                                                 |
-| Developer commits exist after cutover                      | Do not run initial exact-ref/count expectations as if the target were still at its baseline. Preserve the initial mirror/report, verify approved ancestry and target-only changes, and use the rollback procedure if requested.                                                                            |
-| Approval, credentials, or necessary tooling is unavailable | Mark the phase blocked and ask for the specific missing input. Never skip the check or change permissions without approval.                                                                                                                                                                                |
-| Rollback is requested                                      | Preserve both repositories, coordinate the write freeze, and obtain an action-specific approval. Restore approved routing and port target-only changes separately on both branches. Unarchive only on explicit approval; delete/recreate only on an additional explicit request after preserving all work. |
+1. Stop the phase. Journal `blocked` with the observation and evidence, and mark the checkpoint blocked.
+2. Present the compliant options, their effects and who can carry out each one, including deferring or stopping. Examples: arrange a trusted signing identity and rebuild; ask the policy owner how the initial branches may be created; choose a newly approved target.
+3. Journal the operator's `decision`.
+4. Get scoped approval for each in-scope change, or hand off to the authorized owner and wait for their evidence. Enterprise policy changes belong to its administrators, and `--rules-reviewed` records a completed review; it never bypasses a rule.
+5. Rerun the failed check and every gate it affects in a new attempt, compare the live refs and settings, and journal the result.
+6. Resume only when the blocker is cleared. A changed target or manifest needs a new publication approval.
+
+| Observed state | What to do |
+|---|---|
+| Clone or capture interrupted | Check which directories are complete, validate their refs and objects, and confirm the source is still frozen. Keep the failed attempt and use a new path; never delete or change the backup. |
+| Construction refs exist without a valid manifest | Stop and record the refs. Remove them with the stage C cleanup and rebuild in a new attempt; never overwrite the refs or reconstruct a manifest or approval from partial output. |
+| Source tips changed after approval | Stop. Capture and approve a new baseline in a new attempt; the old manifest cannot be reused. If publication already happened, reconcile the published state first. |
+| Publication error or lost connection | Read the target refs and compare them with the manifest, then follow the matching row below. Until a read succeeds, the outcome is unknown. |
+| After a publication error, the target has no refs | LFS objects may already be uploaded. Run the preflight again and get retry approval. |
+| After a publication error, the target has exactly the manifest refs | Publication succeeded. Verify with a fresh mirror and never publish again. |
+| After a publication error, the target has other refs | Stop and keep the evidence. Never force-push or reset the target. |
+| Configuration apply failed | Inventory the target before another apply. Existing environments may be partly configured and the copier never changes them, so reconcile them under a new approval. Keep Actions disabled. |
+| Verification reports `REVIEW` | Record an owner and disposition for each item, and resolve archive dependencies and incomplete checks. The phase passes only when every item is remediated or has an approved disposition. |
+| Developer commits exist after cutover | The exact-baseline checks no longer apply. Keep the original mirror and report, verify approved ancestry and target-only changes, and follow the rollback procedure if requested. |
+| Approval, credentials or tools unavailable | Mark the phase blocked and ask for the specific missing item. Never skip the check or change permissions without approval. |
+| Rollback requested | Preserve both repositories, coordinate the write freeze and get approval for each rollback action. Restore the approved routing and port target-only changes to each branch separately. Unarchive only with approval, and delete or recreate a repository only on a further explicit request after all work is preserved. |

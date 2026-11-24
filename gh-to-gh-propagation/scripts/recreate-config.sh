@@ -10,20 +10,22 @@ Usage: recreate-config.sh --source OWNER/REPO --target OWNER/REPO \
 Default: inventory and dry run. --apply requires typing the exact confirmation
 "SOURCE_HOST/OWNER/REPO -> TARGET_HOST/OWNER/REPO" (lowercase, as printed).
 Hosts default to $GH_HOST or github.com; for GHE.com use SUBDOMAIN.ghe.com.
-API versions: SOURCE_GH_API_VERSION / TARGET_GH_API_VERSION, else GH_API_VERSION,
+API versions: SOURCE_GH_API_VERSION and TARGET_GH_API_VERSION, else GH_API_VERSION,
 else 2026-03-10.
 
 Copied: selected repository settings, topics (replaced), repository Actions variables
-(created or updated), and missing environments with wait timer, deployment branch/tag
-policy, and environment variables. Existing target environments, matched
-case-insensitively, are never written. Environments whose source has required
-reviewers, other unhandled rules, custom deployment protection rules, unreadable
-custom rules, or a non-ASCII name with no exact target match block --apply before
-any write; create those manually in the target, then rerun.
+(created or updated), and missing environments with their wait timer, deployment
+branch and tag policies, and environment variables. Existing target environments,
+matched ignoring ASCII case, are never written. Environments whose source has
+required reviewers, other unhandled rules, custom deployment protection rules,
+unreadable custom rules, or a non-ASCII name with no matching target environment
+block --apply before any write; create those by hand in the target, then rerun.
 Secret values are never read. Variable values are read only to copy them and are
 never printed or logged.
-Exit codes: 0 inventory/dry run or successful apply; 1 API/runtime failure or blocked
-plan; 2 invalid arguments or missing prerequisites.
+Exit codes: 0 dry run or successful apply; 1 API or runtime failure, refused target
+(archived, archived state unknown, or same repository as the source), confirmation
+mismatch, or blocked plan; 2 invalid arguments, missing gh or jq, or failed gh
+authentication.
 USAGE
 }
 
