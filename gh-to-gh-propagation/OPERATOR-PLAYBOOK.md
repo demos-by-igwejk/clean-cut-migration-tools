@@ -31,11 +31,13 @@ jq -n --arg id "$RUN_ID" '{schema:"clean-cut-migration-state/v1",run_id:$id,phas
 journal --event pass --action "Opened run and initialized checkpoint" --reference state.json
 ```
 
-Fill in `inputs.json` using the [field reference](#inputsjson-fields). `main` and `26A` are example names; the scripts have no default branch names. The operator, approval reference and commit identity are written into every baseline commit, so anyone who can read the target sees them, and changing them means rebuilding the baseline.
+Keep the run directory private. Git ignores it, but it is not encrypted and is not a durable backup.
+
+### Fill in the inputs
+
+Fill in `inputs.json` in the run directory using the [field reference](#inputsjson-fields). This step follows the opening block because that block creates the file, and any lookups the values need, such as source refs, are then journaled with the run. `main` and `26A` are example names; the scripts have no default branch names. The operator, approval reference and commit identity are written into every baseline commit, so anyone who can read the target sees them, and changing them means rebuilding the baseline.
 
 Record the freeze, backup and rollback owners and the acceptance checks in `state.json`. Inputs record intent; every action, including `create_if_missing` and `archive_source_after_acceptance`, still needs approval at its gate.
-
-Keep the run directory private. Git ignores it, but it is not encrypted and is not a durable backup.
 
 ### Load the inputs in every shell
 
