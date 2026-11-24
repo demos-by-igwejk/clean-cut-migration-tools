@@ -55,20 +55,20 @@ Collect:
 
 | Input group | What to collect |
 |---|---|
-| Identity and intent | Rehearsal or production, operator, change or approval reference, and the source and target hosts and `OWNER/REPO`. Never infer a host from the current `gh` login. |
+| Identity and intent | Rehearsal or production, operator, approval reference (the authorizing change record, such as `CHG-1234`), and the source and target hosts and `OWNER/REPO`. Never infer a host from the current `gh` login. |
 | Target preparation | An existing empty target, or permission to create one; its visibility, default branch, owners and access model. Creation defaults to off and visibility to private. |
 | Branches and content | Both target branch names, always asked for and never inferred: base (the intended default branch) and development. Full source refs when they differ from the target names. Approved commits and trees come after inspection. |
 | Platform and identity | Source and target REST API versions, commit author and committer, whether signing is required, and a signing-key reference if it is. The scripts default to API version `2026-03-10`; confirm that each host supports the version used. |
 | Acceptance | Size metric and threshold, source freeze window and accountable owner, backup destination and readability evidence, CI, build and deployment checks, rollback owner, and hosted rehearsal evidence before production. |
 | Completion | Whether to archive the source (default no). This preference does not approve archival. |
 
-Put the non-secret machine-readable values in `inputs.json` and the remaining owner decisions in `state.json`. Read the inputs with the playbook's shared reader, which accepts v2 inputs and recorded v1 runs. Reject missing values, placeholders, malformed `OWNER/REPO` or host names, invalid refs, limits that are not positive, and credential-bearing URLs. Take canonical URLs and numeric repository IDs from the API rather than accepting arbitrary push destinations.
+Put the non-secret machine-readable values in `inputs.json`, following the playbook's [field reference](../../../gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#inputsjson-fields), and the remaining owner decisions in `state.json`. Tell the operator that the operator name, approval reference and commit identity are published in every baseline commit. The playbook's loading block runs `check-inputs.jq`, which lists each missing or malformed field, then reads the branches with the shared reader, which accepts v2 inputs and recorded v1 runs. Ask the operator for each listed field rather than guessing a value. Take canonical URLs and numeric repository IDs from the API rather than accepting arbitrary push destinations.
 
-After each phase, update `state.json` (schema `clean-cut-migration-state/v1`) with the run ID and mode, canonical identities and numeric IDs, approved inputs, phase and status, artifact paths, command exit codes and times, approvals and open blockers. Each approval records who approved what and when, the exact resource, manifest or action, and its evidence reference. Record the tooling Git revision and the hashes of the scripts used, including uncommitted or untracked script content.
+After each phase, update `state.json` with the playbook's [checkpoint keys](../../../gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#statejson-keys). Each approval records who approved what and when, the exact resource, manifest or action, and its evidence reference. Record the tooling report from playbook stage A, which covers uncommitted and untracked script content.
 
 Use the statuses `pending`, `in_progress`, `blocked` and `done`. Write each attempt's logs and reports to new numbered files, and never overwrite a manifest or an earlier verification report. Neither the inputs nor the checkpoint count as approval: a resumed session rechecks live state and gets fresh approval for its next remote change.
 
-From intake onward, journal every phase with the playbook's `journal.py`, sharing one journal and checkpoint with any manual operator. Journal the intent before each action and its outcome, exit status and evidence after it, along with approvals, decisions, failures, retries, handoffs and rollback. If a journal write fails, stop and reconcile any action already attempted. Never write secrets, raw API payloads or transcripts to the journal.
+From intake onward, journal every phase with the playbook's `journal.py` and its [event and phase names](../../../gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#journal-events), sharing one journal and checkpoint with any manual operator. Journal the intent before each action and its outcome, exit status and evidence after it, along with approvals, decisions, failures, retries, handoffs and rollback. If a journal write fails, stop and reconcile any action already attempted. Never write secrets, raw API payloads or transcripts to the journal.
 
 ## Guided execution
 
@@ -144,7 +144,7 @@ Finish with the source and target identities, published baseline refs, evidence 
 
 ## Resume and rollback
 
-On resume, read the inputs, checkpoint, journal, manifest and earlier reports, and compare the recorded repository IDs and script hashes with the current ones. A changed identity or tooling, drift or unexpected refs need review before you continue. Revalidate completed phases as needed; a `done` status alone is not enough.
+On resume, read the inputs, checkpoint, journal, manifest and earlier reports, and compare the recorded repository IDs and tooling report with the current ones. A changed identity or tooling, drift or unexpected refs need review before you continue. Revalidate completed phases as needed; a `done` status alone is not enough.
 
 For partial publication or configuration, apply the playbook's [recovery table](../../../gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#recovery-and-resume) to the live state and follow the blocker steps in stage 1. The exact-baseline verifier applies to the initial publication. Once developer commits exist, keep the original verification evidence and assess the approved descendants; never rewrite history to make that verifier pass.
 

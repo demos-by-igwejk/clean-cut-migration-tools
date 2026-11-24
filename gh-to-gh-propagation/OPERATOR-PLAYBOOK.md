@@ -8,7 +8,7 @@ Run the commands one stage at a time from the tooling checkout. Each **Gate** ne
 
 ### Open a new run
 
-Agree on the mode (a rehearsal against a disposable target, or production), the operator, the change reference and a unique run ID. Set `RUN_ID` to a new single directory name and `ACTOR` to the operator, then open the run before any discovery or remote operation:
+Agree on the mode (a rehearsal against a disposable target, or production), the operator, the approval reference (the change record that authorizes the migration, such as `CHG-1234`) and a unique run ID. Set `RUN_ID` to a new single directory name and `ACTOR` to the operator, then open the run before any discovery or remote operation:
 
 ```bash
 set -Eeuo pipefail
@@ -31,17 +31,7 @@ jq -n --arg id "$RUN_ID" '{schema:"clean-cut-migration-state/v1",run_id:$id,phas
 journal --event pass --action "Opened run and initialized checkpoint" --reference state.json
 ```
 
-Fill in `inputs.json`:
-
-- the mode, the source and target hosts and repositories, and the intended target visibility;
-- both target branch names: `base` becomes the target's default branch and `development` is the other retained line;
-- `source_base_ref` and `source_development_ref`, when the source refs are not `refs/heads/<name>`;
-- the operator, approval reference, commit identity and API versions;
-- the signing requirement, push-size limit, size acceptance metric and threshold, and rehearsal evidence reference.
-
-Change `exceptions_file` only when the configuration evidence is not in the run directory's `config-exceptions.json`.
-
-`main` and `26A` are example names; the scripts have no default branch names. Source refs must point directly at commits, so use branches or lightweight tags. `publish-baseline.sh` compares the advertised ref value, which for an annotated tag is the tag object, so an annotated tag always reports source drift.
+Fill in `inputs.json` using the [field reference](#inputsjson-fields). `main` and `26A` are example names; the scripts have no default branch names. The operator, approval reference and commit identity are written into every baseline commit, so anyone who can read the target sees them, and changing them means rebuilding the baseline.
 
 Record the freeze, backup and rollback owners and the acceptance checks in `state.json`. Inputs record intent; every action, including `create_if_missing` and `archive_source_after_acceptance`, still needs approval at its gate.
 
@@ -60,6 +50,7 @@ SCRIPTS="$ROOT/gh-to-gh-propagation/scripts"
 : "${RUN_DIR:?use the approved run directory}" "${ACTOR:?set the operator}"
 journal() { python3 "$SCRIPTS/journal.py" --run-dir "$RUN_DIR" --actor "$ACTOR" --phase "$PHASE" --attempt "$ATTEMPT" "$@"; }
 INPUTS=${INPUTS:-"$RUN_DIR/inputs.json"}
+jq -er -f "$SCRIPTS/check-inputs.jq" "$INPUTS" >/dev/null
 SOURCE_HOST=$(jq -er '.source.host' "$INPUTS")
 SOURCE_REPO=$(jq -er '.source.repository' "$INPUTS")
 TARGET_HOST=$(jq -er '.target.host' "$INPUTS")
@@ -69,11 +60,16 @@ BASE_BRANCH=$(jq -r '.base' <<<"$BRANCHES")
 DEV_BRANCH=$(jq -r '.development' <<<"$BRANCHES")
 BASE_REF=$(jq -r '.source_base_ref' <<<"$BRANCHES")
 DEV_REF=$(jq -r '.source_development_ref' <<<"$BRANCHES")
-git check-ref-format "$BASE_REF"
-git check-ref-format "$DEV_REF"
+for ref in "$BASE_REF" "$DEV_REF" "refs/heads/$BASE_BRANCH" "refs/heads/$DEV_BRANCH"; do
+  git check-ref-format "$ref"
+done
+git check-ref-format --branch "$BASE_BRANCH" >/dev/null
+git check-ref-format --branch "$DEV_BRANCH" >/dev/null
 SOURCE_GH_API_VERSION=$(jq -er '.api_versions.source' "$INPUTS")
 TARGET_GH_API_VERSION=$(jq -er '.api_versions.target' "$INPUTS")
 export SOURCE_GH_API_VERSION TARGET_GH_API_VERSION
+EXCEPTIONS=$(jq -er '.exceptions_file' "$INPUTS")
+[[ $EXCEPTIONS == /* ]] || EXCEPTIONS="$RUN_DIR/$EXCEPTIONS"
 BACKUP="$RUN_DIR/source-archive-backup.git"
 CONSTRUCTION="$RUN_DIR/source-construction.git"
 MANIFEST="$RUN_DIR/lean-baseline-manifest.json"
@@ -81,13 +77,7 @@ BRANCH_ARGS=(--base-branch "$BASE_BRANCH" --development-branch "$DEV_BRANCH"
   --main-ref "$BASE_REF" --maint-ref "$DEV_REF")
 ```
 
-Before the first run of this block, validate `inputs.json`:
-
-- Check the JSON types and that every required field is filled in. `jq -e` alone accepts an empty string.
-- Branch and ref names must pass `git check-ref-format`.
-- Hosts and repositories must not contain credentials or query strings, and no field may hold command text.
-
-The templates start with blank fields. Fill in real operator, owner, reference and date values; never use placeholder approval evidence. Configuration evidence uses `YYYY-MM-DD` dates. Resolve a relative `exceptions_file` path against `$RUN_DIR`.
+The block stops while `inputs.json` is incomplete. [`check-inputs.jq`](scripts/check-inputs.jq) prints one line for each missing or invalid field, such as `approval_reference: required`, and `git check-ref-format` then checks the branch and ref names. Correct the file and run the block again. Use real names and references: the check confirms a value's form, not that it is true.
 
 ### Resume a run or switch interfaces
 
@@ -95,7 +85,7 @@ Use the original `RUN_DIR`. Skip the opening block: do not copy the templates ag
 
 1. Set `RUN_DIR`, `ACTOR`, `PHASE` and a new `ATTEMPT` number, then run the block above.
 2. Read `state.json`, the journal, the inputs, the manifest and the latest numbered reports.
-3. Compare repository IDs, live refs and settings, script hashes and open decisions with the record. An `intent` without a recorded result means the outcome is unknown; reconcile it with the [recovery table](#recovery-and-resume).
+3. Compare repository IDs, live refs and settings, the tooling report and open decisions with the record. To compare the tooling, write a new report with the stage A command and diff it with the last one. An `intent` without a recorded result means the outcome is unknown; reconcile it with the [recovery table](#recovery-and-resume).
 4. Append a `resume` or `handoff` event that references `state.json`. A v1 run that has no journal starts one now and references the existing evidence, without back-filling earlier events.
 5. Get fresh approval before the next remote change.
 
@@ -106,13 +96,13 @@ These rules apply to every stage.
 - Run commands from the tooling checkout, never from a source or target working tree. Resolve absolute paths once and record them in `state.json`.
 - Use Bash with `set -Eeuo pipefail`, `umask 077` and `GIT_NO_REPLACE_OBJECTS=1`, and leave tracing off.
 - Pass credentials only through `gh` and Git credential helpers, never as command arguments. Leave the global Git identity and credential settings unchanged.
-- Set `PHASE` and `ATTEMPT` for the stage. Before each command, journal an `intent` with its stage, non-secret arguments and destination. Afterwards, journal `pass`, `fail` or `blocked` with the exit code and a numbered evidence reference.
+- Set `PHASE` and `ATTEMPT` as the [journal events](#journal-events) reference describes. Before each command, journal an `intent` with its stage, non-secret arguments and destination. Afterwards, journal `pass`, `fail` or `blocked` with the exit code and a numbered evidence reference.
 - Write each attempt's logs and reports to new numbered files.
 - When a nonzero exit is possible, capture the status, inspect it and stop the phase if needed. Never append `|| true`. If you pipe through `tee`, keep `pipefail` and the script's own exit status.
 - Never run the publication or configuration scripts in a loop that retries failures.
 - Journal each owner's `decision` or `approval`, with its exact scope and reference, before the action it covers, including actions taken outside the CLI.
 - Keep journal actions short. Do not paste commands or transcripts.
-- Keep `state.json` current: mode, phase and status (`pending`, `in_progress`, `blocked`, `done`), identities and IDs, script revision and hashes, approvals, open blockers and artifact paths.
+- Keep `state.json` current with the [checkpoint keys](#statejson-keys).
 - Never edit past journal events; append a correction instead.
 - If evidence cannot be written, stop. If the action already ran, reconcile its result before trying again.
 
@@ -149,6 +139,19 @@ gh auth status --hostname "$TARGET_HOST"
 python3 -m unittest discover -s "$ROOT/gh-to-gh-propagation/tests" -v
 ```
 
+Record the tooling revision, any uncommitted script changes and the hash of each script, and reference the report in `state.json`. For a committed script, the hash equals its blob ID in that revision.
+
+```bash
+{
+  git -C "$ROOT" rev-parse HEAD
+  git -C "$ROOT" status --porcelain --untracked-files=all -- gh-to-gh-propagation/scripts
+  for script in "$SCRIPTS"/*; do
+    hash=$(git -C "$ROOT" hash-object "$script")
+    printf '%s %s\n' "$hash" "${script##*/}"
+  done
+} > "$RUN_DIR/reports/tooling-$ATTEMPT.txt"
+```
+
 Keep credential and debug output out of the evidence. If authentication fails, have the operator sign in to that host securely and repeat the check. Confirm each API version with a successful read-only call and the host's documentation. Never fall back to another API version or read a missing field as a default.
 
 Read the source identity, then the target identity if the target exists:
@@ -164,13 +167,14 @@ gh api --hostname "$TARGET_HOST" -H "X-GitHub-Api-Version: $TARGET_GH_API_VERSIO
   > "$RUN_DIR/target-identity.json"
 ```
 
-If the target lookup fails, stop and resolve access or existence first. To create the target after approval, check `gh repo create --help` for the installed version, then create the approved `OWNER/REPO` with `GH_HOST="$TARGET_HOST"` and the approved visibility. Leave out README, license and `.gitignore` options, `--source`, `--push` and `--clone`. For a private target:
+If the target lookup fails, stop and resolve access or existence first. Create a missing target only when `target.create_if_missing` is `true` and the gate approval covers it. Check `gh repo create --help` for the installed version, then create the approved `OWNER/REPO` with the approved visibility and no initial content: leave out README, license and `.gitignore` options, `--source`, `--push` and `--clone`.
 
 ```bash
-GH_HOST="$TARGET_HOST" gh repo create "$TARGET_REPO" --private
+VISIBILITY=$(jq -er '.target.visibility' "$INPUTS")
+GH_HOST="$TARGET_HOST" gh repo create "$TARGET_REPO" "--$VISIBILITY"
 ```
 
-Read the target identity again and confirm its host and path, repository ID, visibility, active state and emptiness.
+Read the target identity again and confirm its host and path, repository ID, active state and emptiness. For a new or existing target, its `visibility` must match `target.visibility`.
 
 Once both identities are confirmed, load the canonical HTTPS clone URLs. Repeat these two assignments in every later shell.
 
@@ -293,7 +297,7 @@ For each large file and each archive reference, the owners decide whether to cha
 
 **Gate: construction.** The owners approve the two frozen commit IDs, the selected trees, the ancestry and merge base, the measured size, any content overrides, the commit identity and the signing choice. Journal the approval.
 
-Set `MAIN_SOURCE` and `MAINT_SOURCE` to the approved base and development commit IDs; the scripts keep the older `main` and `maint` labels. Set the commit identity in this shell only, then build:
+Set `MAIN_SOURCE` and `MAINT_SOURCE` to the approved base and development commit IDs; the scripts keep the older `main` and `maint` labels. Set the commit identity in this shell only, add the signing option when `signing.required` is `true`, then build:
 
 ```bash
 GIT_AUTHOR_NAME=$(jq -er '.commit_identity.name' "$INPUTS")
@@ -303,12 +307,17 @@ export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME"
 export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
 OPERATOR=$(jq -er '.operator' "$INPUTS")
 APPROVAL=$(jq -er '.approval_reference' "$INPUTS")
-bash "$SCRIPTS/build-baseline.sh" build --git-dir "$CONSTRUCTION" "${BRANCH_ARGS[@]}" \
-  --main-commit "$MAIN_SOURCE" --maint-commit "$MAINT_SOURCE" \
-  --approval "$APPROVAL" --operator "$OPERATOR" --manifest "$MANIFEST"
+BUILD_ARGS=(--main-commit "$MAIN_SOURCE" --maint-commit "$MAINT_SOURCE"
+  --approval "$APPROVAL" --operator "$OPERATOR" --manifest "$MANIFEST")
+SIGNING=$(jq -r '.signing.required' "$INPUTS")
+if [[ $SIGNING == true ]]; then
+  KEY_REFERENCE=$(jq -r '.signing.key_reference // ""' "$INPUTS")
+  if [[ -n $KEY_REFERENCE ]]; then BUILD_ARGS+=(--signing-key "$KEY_REFERENCE"); else BUILD_ARGS+=(--sign); fi
+fi
+bash "$SCRIPTS/build-baseline.sh" build --git-dir "$CONSTRUCTION" "${BRANCH_ARGS[@]}" "${BUILD_ARGS[@]}"
 ```
 
-Add `--sign` or `--signing-key KEY_REFERENCE` when signatures are required; pass a key reference, never private-key contents. Add `--main-tree`, `--maint-tree` or `--base-tree` only for approved cleaned trees that exist in the construction mirror and whose differences were reviewed. Journal every extra argument and run the command exactly as approved.
+A blank `signing.key_reference` signs with the configured key. Append `--main-tree`, `--maint-tree` or `--base-tree` to `BUILD_ARGS` only for approved cleaned trees that exist in the construction mirror and whose differences were reviewed. Journal every extra argument and run the command exactly as approved.
 
 Check the manifest's source commit IDs, trees, topology, signing state and `target_refs` against the approval, and look at the new graph:
 
@@ -377,7 +386,7 @@ Review flags never waive a hard failure. Pass `--submodules-reviewed` only after
 
 ## E. Configuration and final acceptance
 
-Set `EXCEPTIONS` to the approved `exceptions_file` path, or to `$RUN_DIR/config-exceptions.json`, and keep it out of version control. Run the configuration dry run:
+The loading block sets `EXCEPTIONS` from `exceptions_file`; keep that file out of version control. Run the configuration dry run:
 
 ```bash
 CONFIG_ARGS=(--source "$SOURCE_REPO" --target "$TARGET_REPO"
@@ -400,7 +409,7 @@ actual_default=$(gh api --hostname "$TARGET_HOST" -H "X-GitHub-Api-Version: $TAR
 
 Both writes must fall within the approved configuration scope. If the source and target default branches are meant to differ, record the parity finding as an owner-approved difference; never hide a wrong target default. Keep Actions disabled and settle unsupported configuration with the accountable owners.
 
-Fill in every manual-evidence field truthfully. The untouched template is incomplete on purpose, and the validator rejects it.
+Fill in every manual-evidence field truthfully, with dates as `YYYY-MM-DD`; technical guide [§9](README.md#9-configuration-parity-validation) describes the file. The untouched template is incomplete on purpose, and the validator rejects it.
 
 ```bash
 bash "$SCRIPTS/validate-config-parity.sh" "${CONFIG_ARGS[@]}" \
@@ -453,3 +462,66 @@ When a check fails or a blocker appears:
 | Developer commits exist after cutover | The exact-baseline checks no longer apply. Keep the original mirror and report, verify approved ancestry and target-only changes, and follow the rollback procedure if requested. |
 | Approval, credentials or tools unavailable | Mark the phase blocked and ask for the specific missing item. Never skip the check or change permissions without approval. |
 | Rollback requested | Preserve both repositories, coordinate the write freeze and get approval for each rollback action. Restore the approved routing and port target-only changes to each branch separately. Unarchive only with approval, and delete or recreate a repository only on a further explicit request after all work is preserved. |
+
+## Run directory reference
+
+Both interfaces read and write the three files below. The scripts write the rest of the run directory: the mirrors, the reports and the manifest, whose fields are listed in technical guide [§6.5](README.md#65-build-the-baseline-commits-locally). Technical guide [§9](README.md#9-configuration-parity-validation) describes `config-exceptions.json`.
+
+### `inputs.json` fields
+
+Start from the [template](../.github/skills/clean-cut-migration/templates/inputs.json); its defaults suit a rehearsal. The loading block runs [`check-inputs.jq`](scripts/check-inputs.jq), which lists every field that still needs a value. Runs opened with the v1 template keep it, with `main` and `maintenance` in place of `base` and `development`.
+
+| Field | Value | Used in |
+|---|---|---|
+| `schema` | `clean-cut-migration-inputs/v2`, as copied. | Every input check |
+| `mode` | `rehearsal` (default) or `production`. | Every approval |
+| `source.host`, `target.host` | Host name only, such as `github.com` or `example.ghe.com`, with no scheme, path, port or credentials. | Every stage |
+| `source.repository`, `target.repository` | `OWNER/REPO`. The same name on two hosts is valid; the same repository on both sides is not. | Every stage |
+| `target.create_if_missing` | `true` to create a missing target. Default `false`. | Stage A |
+| `target.visibility` | `private` (default), `internal` or `public`: the visibility of a new target, and the expected visibility of an existing one. | Stage A |
+| `branches.base`, `branches.development` | Target branch names, which have no defaults. `base` becomes the default branch. The names must differ, and neither may be a directory prefix of the other, such as `dev` and `dev/next`. | Stages A to E |
+| `branches.source_base_ref`, `branches.source_development_ref` | Full source refs, such as `refs/heads/release/26A`, when they differ from `refs/heads/<branch>`; otherwise blank. Use branches or lightweight tags. `publish-baseline.sh` compares the advertised ref value, which for an annotated tag is the tag object, so an annotated tag always reports source drift. | Stages B to D |
+| `api_versions.source`, `api_versions.target` | GitHub REST API version for each host, default `2026-03-10`. Confirm that each host supports it. | Stages A, D and E |
+| `operator` | The person running the migration. Becomes the `Migration-Operator` trailer and the manifest's `operator`. | Stage C |
+| `approval_reference` | ID of the change record that authorizes the migration, such as `CHG-1234`. Becomes the `Migration-Approval` trailer and the manifest's `approval`. | Stage C |
+| `commit_identity.name`, `commit_identity.email` | Author and committer of the baseline commits. They must satisfy the target's commit-metadata rules. | Stage C |
+| `signing.required`, `signing.key_reference` | `true` when the target requires signed commits. Leave the key reference blank to sign with the configured key, or give a GPG key ID or SSH key path; never private-key contents. | Stage C |
+| `max_push_bytes` | Largest estimated pack to push, default `2000000000`, which is below GitHub's 2 GB push limit. Never raise it to get past a platform limit. | Stage D |
+| `size_acceptance.metric`, `size_acceptance.threshold` | How the size reduction is measured and the result it must reach, such as a fresh clone's `size-pack` and at most 20% of the source's. Agree both before construction. | Final acceptance (guide §15) |
+| `exceptions_file` | Configuration evidence file, default `config-exceptions.json`. A relative path resolves against the run directory. | Stage E |
+| `archive_source_after_acceptance` | `true` when archiving the source is in scope. Default `false`. | Cutover |
+| `rehearsal_evidence_reference` | The accepted rehearsal's run ID or report. Required for `production`. | Production intake |
+
+### `state.json` keys
+
+The opening block writes `schema`, `run_id`, `phase` and `status`; add the other keys as the run proceeds. No script reads the file, so these names are a convention that keeps handoffs readable.
+
+| Key | Content |
+|---|---|
+| `schema`, `run_id` | `clean-cut-migration-state/v1` and the run ID. |
+| `mode`, `phase`, `status` | The run mode, the current phase and its status: `pending`, `in_progress`, `blocked` or `done`. |
+| `paths` | Absolute paths of the tooling checkout, run directory, mirrors and manifest. |
+| `tooling` | The tooling commit and the latest `reports/tooling-<attempt>.txt`. |
+| `repositories` | Host, `OWNER/REPO`, numeric ID and canonical clone URL of the source and the target. |
+| `owners` | The freeze, backup, rollback and configuration owners. |
+| `acceptance` | The size metric and threshold, backup destination, and named CI, build and deployment checks. |
+| `approvals` | One entry per approval: gate, approver, exact scope (resource, manifest or action), reference and UTC time. |
+| `blockers` | Each open blocker's gate, cause, owner and chosen resolution. |
+| `evidence` | Report paths and exit codes, with static parity kept apart from live acceptance evidence. |
+
+### Journal events
+
+`journal.py` appends one JSON object per line to `journal.jsonl`, with `phase`, `actor`, `action`, `attempt`, `event`, `run` and `utc`, plus `reference` and `exit_code` when given. It never rewrites a line, so correct a mistake with a new event.
+
+Name the phases `intake`, `preparation` (stage A), `capture` (B), `construction` (C), `publication` (D), `configuration` and `acceptance` (E), `cutover`, `archival` and `rollback`. Raise `ATTEMPT` for each retry and each resumed session, and never reuse a number within a run, because report names include it.
+
+| Event | When | `--reference` |
+|---|---|---|
+| `intent` | Before a command or manual action. | The report it will write, if any |
+| `pass` | The action succeeded. | Its evidence |
+| `fail` | The action failed. | Its evidence |
+| `blocked` | The phase cannot continue until an owner acts. | Required: the evidence |
+| `decision` | The operator chose a path, such as a blocker resolution. | Required: where the decision is recorded |
+| `approval` | An owner approved a gate, with its exact scope. | Required: the approval reference |
+| `resume` | A session continues an existing run. | Required: `state.json` |
+| `handoff` | Control passes to another operator or interface, or the run ends. | Required: `state.json` |

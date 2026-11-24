@@ -25,6 +25,47 @@ class RunContractTests(unittest.TestCase):
         for data in [{}, {**branches, "development": ""}, {**branches, "source_base_ref": "HEAD"}]:
             self.assertNotEqual(read("v2", data).returncode, 0)
 
+    def test_check_inputs_lists_every_missing_or_invalid_field(self):
+        template = Path(__file__).resolve().parents[2] / ".github/skills/clean-cut-migration/templates/inputs.json"
+        def check(data):
+            return subprocess.run(["jq", "-er", "-f", SCRIPTS / "check-inputs.jq"],
+                                  input=json.dumps(data), text=True, capture_output=True)
+        inputs = json.loads(template.read_text())
+        result = check(inputs)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("approval_reference: required", result.stderr)
+        self.assertEqual(len(result.stderr.splitlines()), 12)
+        inputs.update(source={"host": "github.com", "repository": "octo/old"},
+                      operator="Migration Operator", approval_reference="CHG-1234",
+                      commit_identity={"name": "Migration Bot", "email": "bot@example.com"},
+                      size_acceptance={"metric": "rev-list --disk-usage", "threshold": "<= 500 MiB"})
+        inputs["target"].update(host="example.ghe.com", repository="octo/new")
+        inputs["branches"].update(base="main", development="26A")
+        legacy = {**inputs, "schema": "clean-cut-migration-inputs/v1",
+                  "branches": {"main": "main", "maintenance": "26A"}}
+        for data in [inputs, legacy, {**inputs, "mode": "production", "rehearsal_evidence_reference": "run-1"}]:
+            result = check(data)
+            self.assertEqual((result.returncode, result.stdout.strip()), (0, "inputs complete"), result.stderr)
+        invalid = [
+            ({**inputs, "mode": "production"}, "rehearsal_evidence_reference: required"),
+            ({**inputs, "max_push_bytes": "2000000000"}, "max_push_bytes: expected a positive whole number"),
+            ({**inputs, "target": {**inputs["target"], "visibility": "secret"}}, "target.visibility: expected one of"),
+            ({**inputs, "target": {**inputs["target"], "host": "https://example.ghe.com"}}, "target.host: expected a host"),
+            ({**inputs, "target": {**inputs["target"], "host": "GitHub.com", "repository": "Octo/Old"}},
+             "target.repository: must not be the source repository"),
+            ({**inputs, "signing": {"required": False, "key_reference": "ABC"}}, "signing.key_reference: set signing.required"),
+            ({**legacy, "branches": {"main": "main", "maintenance": "main"}}, "branches.maintenance: must differ"),
+            ({**inputs, "branches": {"base": "dev", "development": "dev/next"}}, "directory prefix"),
+            ({**inputs, "branches": {"base": "-stable", "development": "26A"}}, "branches.base: must not start with -"),
+            ({**inputs, "operator": "<operator>"}, "operator: replace the placeholder"),
+            ({**inputs, "commit_identity": {"name": "Bot <bot>", "email": "bot@example.com"}},
+             "commit_identity.name: remove < and >"),
+        ]
+        for data, problem in invalid:
+            result = check(data)
+            self.assertEqual(result.returncode, 1, problem)
+            self.assertIn(problem, result.stderr)
+
     def test_journal_preserves_attempts_across_operator_handoff(self):
         with tempfile.TemporaryDirectory() as tmp:
             def event(actor, attempt, kind, *extra):

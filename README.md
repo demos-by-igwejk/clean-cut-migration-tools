@@ -20,6 +20,7 @@ Both interfaces keep the inputs, checkpoint, journal and reports in the same run
 ## Before you start
 
 - Agree on the two target branch names: the **base** branch, which becomes the default, and the **development** branch. The guides use `main` and `26A` as examples; the scripts have no defaults. Source refs can have different names from the target branches.
+- Gather the values the playbook's [input reference](gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#inputsjson-fields) lists. The operator name, approval reference and commit identity appear in every published baseline commit.
 - Work through the [prerequisite and publication-blocker checks](gh-to-gh-propagation/README.md#publication-blockers-check-before-construction), including rules inherited from the destination organization or enterprise.
 - Install Git, Bash, the GitHub CLI, `jq` and Python 3, plus Git LFS when the source uses it and signing tools when signatures are required.
 - Rehearse on the real source and target hosts before a production cutover.
@@ -30,7 +31,7 @@ Both interfaces keep the inputs, checkpoint, journal and reports in the same run
 |---|---|
 | [`gh-to-gh-propagation/OPERATOR-PLAYBOOK.md`](gh-to-gh-propagation/OPERATOR-PLAYBOOK.md) | The step-by-step procedure. |
 | [`gh-to-gh-propagation/README.md`](gh-to-gh-propagation/README.md) | The technical guide: graph design, checks, configuration, validation, rollback and acceptance. |
-| [`gh-to-gh-propagation/scripts/`](gh-to-gh-propagation/scripts/) | The migration scripts, `journal.py` and the input reader `branch-inputs.jq`. |
+| [`gh-to-gh-propagation/scripts/`](gh-to-gh-propagation/scripts/) | The migration scripts, `journal.py` and the input helpers `check-inputs.jq` and `branch-inputs.jq`. |
 | [`gh-to-gh-propagation/tests/`](gh-to-gh-propagation/tests/) | The local regression suite. |
 | [`.github/skills/clean-cut-migration/`](.github/skills/clean-cut-migration/) | The agent skill and its input and evidence templates. |
 | `gh-to-gh-propagation/.migration-runs/` | Run directories, ignored by Git. |
