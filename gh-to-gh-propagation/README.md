@@ -4,6 +4,27 @@ This guide explains how to move the active work of a large GitHub repository int
 
 To run a migration, follow the [manual operator playbook](OPERATOR-PLAYBOOK.md) or use the [agent interface](../.github/skills/clean-cut-migration/SKILL.md). Both journal every step and ask for two target branch names: the base branch, which becomes the default, and the development branch. The examples use `main` as the base branch and `26A` as the development branch. The base branch is distinct from the synthetic merge base, the shared root commit described in §2. Source and target can be on different hosts, and when a target branch name differs from its source, give the approved full source ref. The [`scripts/`](scripts/) directory implements the procedure and has a local regression suite (§17).
 
+## Contents
+
+- [1. Executive summary](#1-executive-summary)
+- [2. Architecture and commit-graph analysis](#2-architecture-and-commit-graph-analysis)
+- [3. Recommended approach and trade-offs](#3-recommended-approach-and-trade-offs)
+- [4. Prerequisites](#4-prerequisites)
+- [5. Repository cleanup and reference sanitization](#5-repository-cleanup-and-reference-sanitization)
+- [6. Migration procedure](#6-migration-procedure)
+- [7. GitHub configuration and metadata](#7-github-configuration-and-metadata)
+- [8. Configuration recreation automation](#8-configuration-recreation-automation)
+- [9. Configuration parity validation](#9-configuration-parity-validation)
+- [10. Migration validation](#10-migration-validation)
+- [11. Historical investigation workflow](#11-historical-investigation-workflow)
+- [12. Governance and anti-bloat controls](#12-governance-and-anti-bloat-controls)
+- [13. Risks and limitations](#13-risks-and-limitations)
+- [14. Rollback and cutover](#14-rollback-and-cutover)
+- [15. Acceptance checklist](#15-acceptance-checklist)
+- [16. References](#16-references)
+- [17. Scripts and tests](#17-scripts-and-tests)
+- [18. Copilot-guided execution](#18-copilot-guided-execution)
+
 ## 1. Executive summary
 
 Keep the existing repository untouched as the historical archive. Create a new, empty repository and push only a small baseline graph built for it:
@@ -137,13 +158,13 @@ If developers need an older commit sequence in the active repository, run a meas
 
 ### Publication blockers: check before construction
 
-Start this checklist at intake and keep it open until publication. Record each result, its owner and its evidence in the [run journal](OPERATOR-PLAYBOOK.md#command-and-evidence-discipline). For a repository that does not exist yet, review the intended organization and enterprise policy before it is created, and mark target-only checks pending until it exists. An unknown, denied or inconclusive result blocks the phase that depends on it.
+Start this checklist at intake and keep it open until publication. Record each result, its owner and its evidence in the [run journal](OPERATOR-PLAYBOOK.md#rules-for-every-step). For a repository that does not exist yet, review the intended organization and enterprise policy before it is created, and mark target-only checks pending until it exists. An unknown, denied or inconclusive result blocks the phase that depends on it.
 
 | Earliest check | Required evidence |
 |---|---|
 | Intake: tooling, access and host | The operator checks Bash, Git, `gh`, `jq`, Python, LFS and signing tools where needed, host and API versions, and the canonical source identity. The target owner confirms the destination, access and the right to create the initial branches. |
 | Before creation: destination policies and integrations | Organization and enterprise owners identify branch and push rulesets, creation restrictions, signature, metadata and file policies, Actions policies, and installed apps and webhooks, including integrations triggered by creation itself. |
-| After preparation, before build: the actual target | The API identity and visibility match the approved target, it is active, `git ls-remote` succeeds with no output, and Actions are disabled and verified under approval. The rules for both branch names are read in [playbook stage A](OPERATOR-PLAYBOOK.md#a-tooling-authentication-and-target-preparation) and reviewed with the owner. |
+| After preparation, before build: the actual target | The API identity and visibility match the approved target, it is active, `git ls-remote` succeeds with no output, and Actions are disabled and verified under approval. The rules for both branch names are read in [playbook step A9](OPERATOR-PLAYBOOK.md#a9-read-the-target-rules) and reviewed with the owner. |
 | Before freeze and build: recovery, content and LFS | The source owner confirms the window, a full backup including LFS, a readable recovery location and, for production, a representative hosted rehearsal. Review retained trees, Git file and pack limits, the LFS endpoint and quota, submodules and archive dependencies. |
 | Immediately before publication: manifest and drift | A successful publisher dry run against the exact manifest and destination: approved refs and OIDs, a still-frozen source, a still-empty target, Actions and rules, pack size, files and the LFS plan (§6.6). |
 
@@ -178,7 +199,7 @@ The target starts empty and receives only approved refs. Inventory the source re
 
 ### Source inventory
 
-[Playbook stage B](OPERATOR-PLAYBOOK.md#b-capture-the-frozen-source) records the source refs, pull-request refs, backup refs, LFS files, archive size and largest blobs in the run directory. Read the results with these limits in mind:
+[Playbook steps B3 to B7](OPERATOR-PLAYBOOK.md#stage-b-capture-the-frozen-source) record the source refs, pull-request refs, backup refs, LFS files, archive size and largest blobs in the run directory. Read the results with these limits in mind:
 
 - `git ls-remote --refs` lists advertised refs. The `refs/pull/*` query is diagnostic and can miss server-managed refs.
 - An API inventory shows platform refs but neither their object reachability nor whether they can be changed.
@@ -186,7 +207,7 @@ The target starts empty and receives only approved refs. Inventory the source re
 
 The migration proof is the reachable object set of the new repository (§10). A Git client cannot prove that a hosted platform has physically erased objects, so report that platform limit rather than claim erasure.
 
-The target must list no refs before the first push (playbook stage A). After publication, compare its refs exactly with the approved set. A fresh repository matters because GitHub can retain or expose platform-managed refs and objects that ordinary Git refs cannot control.
+The target must list no refs before the first push (playbook step A7). After publication, compare its refs exactly with the approved set. A fresh repository matters because GitHub can retain or expose platform-managed refs and objects that ordinary Git refs cannot control.
 
 ## 6. Migration procedure
 
@@ -198,7 +219,7 @@ Source and target can be on different hosts, for example two GitHub Enterprise C
 
 ### 6.1 Back up and create a separate construction mirror
 
-[Playbook stage B](OPERATOR-PLAYBOOK.md#b-capture-the-frozen-source) clones two mirrors from the source: an archive backup that is never modified, and a separate construction mirror where `build` writes its commits and refs. Both are checked with `git fsck --full`, and their refs are compared to confirm they start identical.
+[Playbook step B2](OPERATOR-PLAYBOOK.md#b2-mirror-the-source) clones two mirrors from the source: an archive backup that is never modified, and a separate construction mirror where `build` writes its commits and refs. Both are checked with `git fsck --full`, and their refs are compared to confirm they start identical.
 
 - The backup never receives construction refs, so the commit list taken from it (`source-original-commit-oids.txt`) holds only source commits. §10 passes it to `verify-lean-repo.sh --source-commits`.
 - When the source uses LFS, fetch the payloads into both mirrors from the reviewed source endpoint, or copy the backup's LFS object cache into the construction mirror and verify its integrity before use.
@@ -209,7 +230,7 @@ A mirror clone covers advertised Git refs only. It does not back up GitHub setti
 
 ### 6.2 Measure size, refs and large objects
 
-Stage B records `count-objects`, `rev-list --disk-usage`, optional `git-sizer` output and a `rank-blobs.sh` ranking for the archive, and lists its LFS files.
+Playbook steps B4 and B7 list the archive's LFS files and record `count-objects`, `rev-list --disk-usage`, optional `git-sizer` output and a `rank-blobs.sh` ranking for it.
 
 `rank-blobs.sh` prints `size<TAB>blob-oid<TAB>path`, largest first, for blobs reachable from all refs or from the revisions given after `--`. It keeps paths that contain spaces intact; a pipeline that splits on whitespace, such as `awk '{ print $4 }'` over `cat-file --batch-check` output, reports `docs dir/big file.bin` as `docs`. The path is the first one at which Git met the blob, and `git log --all --find-object=<oid> --name-status` lists every path for a flagged blob. Git LFS pointer files are small, so LFS payloads are absent from this ranking; `git lfs ls-files --all --size` lists them.
 
@@ -256,7 +277,7 @@ Record the output and have the owners approve `MAIN_SOURCE`, `MAINT_SOURCE` and 
 
 ### 6.4 Decide the minimum new graph
 
-Document the selected base commit and tree and both baseline tree IDs. Stage B ranks the blobs in the three selected trees and lists their contents so that the owners can review required content and large files.
+Document the selected base commit and tree and both baseline tree IDs. Playbook step B10 ranks the blobs in the three selected trees and lists their contents so that the owners can review required content and large files.
 
 The new graph holds only the selected baseline trees, the minimum commits that the tip relation needs, and the objects those trees reference. Intermediate historical commits stay behind. If a selected tree contains a disallowed large object, first create an approved cleaned tree by removing or replacing that content in a controlled working tree, and have the product owners verify the new state. Filtering a current tree changes its contents, so record and approve it as a content change.
 
@@ -268,7 +289,7 @@ Also look for content that still depends on the archive:
 - `.gitmodules` URLs can point at the archive's organization, and relative URLs such as `../shared-lib.git` resolve against the new repository's URL.
 - Workflows, build files and documentation can name the archive repository.
 
-Stage B prints `.lfsconfig` and `.gitmodules` from both tips and searches both tips for the source repository name. Decide for each hit whether to change it in a cleaned tree or approve it; §10 rechecks the published repository.
+Playbook step B10 prints `.lfsconfig` and `.gitmodules` from both tips and searches both tips for the source repository name. Decide for each hit whether to change it in a cleaned tree or approve it; §10 rechecks the published repository.
 
 The archive backup and construction mirror keep the original source refs and objects on purpose. Only the two migration refs go to the fresh target, and §10 checks object reachability and size on a fresh mirror of the target after publication.
 
@@ -331,14 +352,14 @@ How each gate is checked:
 - **Target identity:** `--target-url` must match, exactly and case-sensitively, the `clone_url` or `ssh_url` the API returns for `--target-host` and `--target-repo`, or the `ssh://` form of that `ssh_url`. The script rejects redirected API identities, HTTP Git redirects, and `url.*.insteadOf` or `pushInsteadOf` settings that affect the target. Git and LFS publication use that checked repository, and a different `--target-lfs-url` is rejected. Keep URLs canonical and Git configuration stable for the whole publication window. `--no-api-checks` accepts only a target path starting with `/`, `./` or `../`, or a `file:///` URL.
 - **Empty target:** create the repository without initial files. A successful `git ls-remote "$TARGET_URL"` prints nothing. The script checks again immediately before pushing and aborts on a lookup failure; an error never counts as an empty target. Empty-ref leases stop the push from updating a branch created concurrently.
 - **Not archived and Actions disabled:** the API must report `archived` and Actions `enabled` as `false`; an unknown value fails. Neither operator path uses `--allow-actions-enabled`. Enable Actions only under approval after §6.8 and parity (§9).
-- **Rules:** the script reads the active rules for both branch names from `rules/branches/<name>`, which includes rules inherited from organization and enterprise rulesets. Any active rule requires `--rules-reviewed`, passed after the owner review in [playbook stage A](OPERATOR-PLAYBOOK.md#a-tooling-authentication-and-target-preparation). The flag records that review and lifts no rule. A `required_signatures` rule always stops an unsigned build, with or without it.
+- **Rules:** the script reads the active rules for both branch names from `rules/branches/<name>`, which includes rules inherited from organization and enterprise rulesets. Any active rule requires `--rules-reviewed`, passed after the owner review in [playbook step A10](OPERATOR-PLAYBOOK.md#a10-review-the-rules-and-integrations). The flag records that review and lifts no rule. A `required_signatures` rule always stops an unsigned build, with or without it.
 - **Limits:** the script measures the pack with `git pack-objects` against `--max-push-bytes` (default 2,000,000,000 bytes) and lists blobs above 100 MiB. If either check fails, build cleaned trees that move the files to Git LFS or out of the repository (§6.4).
 - **LFS:** the script detects LFS from `filter=lfs` in a `.gitattributes` file at any depth in the three baseline trees, and then requires `git-lfs` and a target endpoint. Whether or not LFS is used, it reads the root `.lfsconfig` at both branch tips and stops when that file sets an LFS endpoint or fetch filter, until the owners approve it (`--lfsconfig-reviewed`). Confirm that Git LFS is enabled for the target and has enough storage.
 - **Apps and webhooks:** review `gh api --hostname "$TARGET_HOST" orgs/ORG/installations` and `orgs/ORG/hooks`, and record which ones will act on the new repository. They keep working while Actions is disabled.
 
 ### 6.7 Publish only approved refs
 
-[Playbook stage D](OPERATOR-PLAYBOOK.md#d-preflight-publish-and-verify) runs the preflight, which changes nothing, and after publication approval repeats the same arguments with `--apply`. The rehearsal ran against local bare repositories, so it used `--no-api-checks`:
+[Playbook steps D1 to D3](OPERATOR-PLAYBOOK.md#stage-d-publish-and-verify) run the preflight, which changes nothing, and after publication approval repeat the same arguments with `--apply`. The rehearsal ran against local bare repositories, so it used `--no-api-checks`:
 
 ```bash
 bash "$SCRIPTS/publish-baseline.sh" --manifest "$MANIFEST" --git-dir "$CONSTRUCTION" \
@@ -372,7 +393,7 @@ What publication guarantees, and where it stops:
 - Exit status `0` from `git lfs push` does not show that every object reached the target. The proof is §10, which downloads every object from the target endpoint and runs `git lfs fsck` on every published commit.
 - Neither push copies tags, other branches, `refs/replace/*`, notes or platform objects.
 
-[Playbook stage E](OPERATOR-PLAYBOOK.md#e-configuration-and-final-acceptance) sets the target's default branch to the base branch with owner approval. The source stays unarchived until the final gate.
+[Playbook step E3](OPERATOR-PLAYBOOK.md#e3-apply-the-configuration-and-set-the-default-branch) sets the target's default branch to the base branch with owner approval. The source stays unarchived until the final gate.
 
 ### 6.8 Recreate GitHub configuration and cut over
 
@@ -408,7 +429,7 @@ A Git push carries refs and objects only. GitHub settings and product data each 
 Notes by area:
 
 - **Identity:** GHE.com has no public repositories. `recreate-config.sh` copies the description, homepage, topics and a fixed list of merge and feature settings. It never copies name, visibility, default branch or archived state.
-- **Default branch:** [playbook stage E](OPERATOR-PLAYBOOK.md#e-configuration-and-final-acceptance) sets it and reads it back, and §9 compares it with the source.
+- **Default branch:** [playbook step E3](OPERATOR-PLAYBOOK.md#e3-apply-the-configuration-and-set-the-default-branch) sets it and reads it back, and §9 compares it with the source.
 - **Rulesets:** rulesets and classic branch protection can layer ([rulesets](https://docs.github.com/en/enterprise-cloud@latest/repositories/configuring-branches-and-merges-in-your-repository/managing-rulesets/about-rulesets)). Active organization and enterprise rulesets that target the new repository apply to its first push, the baseline publication (§6.6). IDs, actor IDs and enterprise or organization scope can differ. `recreate-config.sh` reports repository and inherited ruleset counts; nothing compares rulesets automatically.
 - **Permissions:** Git history carries no team membership or organization policy. Recheck team grants and inherited organization access. GHE.com supports only Enterprise Managed Users, whose usernames carry a hidden enterprise-specific shortcode suffix ([username considerations](https://docs.github.com/en/enterprise-cloud@latest/admin/managing-iam/iam-configuration-reference/username-considerations-for-external-authentication)), so across enterprises, map each user and team.
 - **`CODEOWNERS` and workflows:** the file migrates as Git content, but its users and teams must exist in the target enterprise, and its enforcement needs a separate check. Review action pinning, permissions, reusable-workflow references and environment names. Reusable workflows and actions referenced as `OWNER/REPO` must be reachable from the target enterprise. GHE.com has no GitHub Marketplace, and actions that hard-code `api.github.com` or need GitHub.com resources may not work ([GHE.com feature overview](https://docs.github.com/en/enterprise-cloud@latest/admin/data-residency/feature-overview-for-github-enterprise-cloud-with-data-residency)).
@@ -428,7 +449,7 @@ Notes by area:
 
 ## 8. Configuration recreation automation
 
-[`scripts/recreate-config.sh`](scripts/recreate-config.sh) inventories the source configuration and recreates a bounded subset on the target: repository settings, topics, repository Actions variables, and missing environments with their wait timers, deployment branch and tag policies, and environment variables. For manual handling it reports secret names, the organization variable and secret names visible to the source, the webhook count, and repository and inherited ruleset counts. It never reads secret values, and it does not copy webhooks, deploy keys, rulesets, reviewers, team grants, OIDC trust or organization settings. [Playbook stage E](OPERATOR-PLAYBOOK.md#e-configuration-and-final-acceptance) has the commands.
+[`scripts/recreate-config.sh`](scripts/recreate-config.sh) inventories the source configuration and recreates a bounded subset on the target: repository settings, topics, repository Actions variables, and missing environments with their wait timers, deployment branch and tag policies, and environment variables. For manual handling it reports secret names, the organization variable and secret names visible to the source, the webhook count, and repository and inherited ruleset counts. It never reads secret values, and it does not copy webhooks, deploy keys, rulesets, reviewers, team grants, OIDC trust or organization settings. [Playbook steps E1 to E3](OPERATOR-PLAYBOOK.md#stage-e-configure-accept-and-cut-over) have the commands.
 
 ### Prerequisites and permissions
 
@@ -573,7 +594,7 @@ For each check, journal the command and output, the expected result, the operato
 
 ### 10.1 Automated graph, object and LFS verification
 
-Take a fresh mirror of the target after publication and run [`scripts/verify-lean-repo.sh`](scripts/verify-lean-repo.sh). It reads the mirror and the manifest and writes to no remote. Against GitHub, [playbook stage D](OPERATOR-PLAYBOOK.md#d-preflight-publish-and-verify) passes `--lfs-url "${TARGET_URL%/}/info/lfs"`. The §6 rehearsal published to a local bare repository, whose `file://` URL is also its LFS endpoint, with `$SOURCE_REPO` set to `old-org/large-repo`. It ran:
+Take a fresh mirror of the target after publication and run [`scripts/verify-lean-repo.sh`](scripts/verify-lean-repo.sh). It reads the mirror and the manifest and writes to no remote. Against GitHub, [playbook step D4](OPERATOR-PLAYBOOK.md#d4-verify-a-fresh-mirror) passes `--lfs-url "${TARGET_URL%/}/info/lfs"`. The §6 rehearsal published to a local bare repository, whose `file://` URL is also its LFS endpoint, with `$SOURCE_REPO` set to `old-org/large-repo`. It ran:
 
 ```bash
 git clone --mirror "$TARGET_URL" "$VERIFY_MIRROR"
@@ -892,7 +913,7 @@ The automation is in [`scripts/`](scripts/) and its regression tests are in [`te
 | [`validate-config-parity.sh`](scripts/validate-config-parity.sh) | §9 | The report file, overwritten on each run. | `0` parity with evidence; `1` difference, unresolved unknown, or missing or pending manual category; `2` usage, invalid exceptions, same repository, or core API or runtime failure. |
 
 - **Uncaught failures:** the scripts run with `set -Eeuo pipefail`. In `rank-blobs.sh`, `build-baseline.sh`, `publish-baseline.sh` and `verify-lean-repo.sh`, a command failure the script does not handle exits with that command's code (§10.1 describes the verifier's output in that case). The two configuration scripts map such failures to `1` (`recreate-config.sh`) and `2` (`validate-config-parity.sh`).
-- **Partial build:** a `build` failure after the first `git commit-tree` can leave unreferenced objects in the construction mirror. The construction refs are created before the manifest, so a failed manifest write leaves those refs and can leave `<manifest>.tmp.<pid>`; remove them with the [playbook's stage C cleanup](OPERATOR-PLAYBOOK.md#c-construct-the-approved-baseline) before rebuilding.
+- **Partial build:** a `build` failure after the first `git commit-tree` can leave unreferenced objects in the construction mirror. The construction refs are created before the manifest, so a failed manifest write leaves those refs and can leave `<manifest>.tmp.<pid>`; remove them with [playbook step C4](OPERATOR-PLAYBOOK.md#c4-rebuild-only-if-the-owners-approve-a-new-baseline) before rebuilding.
 
 Run the tests from the repository root with Python 3 (standard library only), Git and `jq`:
 
@@ -918,6 +939,6 @@ The mock implements only the endpoints and fields the scripts use, in GitHub's d
 
 ## 18. Copilot-guided execution
 
-The [clean-cut-migration agent skill](../.github/skills/clean-cut-migration/SKILL.md) runs this procedure through GitHub Copilot, using the same scripts, gates and journal as the [playbook](OPERATOR-PLAYBOOK.md). Open this repository in Copilot and ask `Use the clean-cut-migration skill to guide me through a rehearsal.`, or `Use the clean-cut-migration skill to resume the run at <run-directory>.` for an interrupted run. In Copilot CLI you can also type `/clean-cut-migration`, and `/skills` lists the available skills.
+The [clean-cut-migration agent skill](../.github/skills/clean-cut-migration/SKILL.md) runs this procedure through GitHub Copilot, following the same steps, scripts, gates and journal as the [playbook](OPERATOR-PLAYBOOK.md). Open this repository in Copilot and ask `Use the clean-cut-migration skill to guide me through a rehearsal.`, or `Use the clean-cut-migration skill to resume the run at <run-directory>.` for an interrupted run. In Copilot CLI you can also type `/clean-cut-migration`, and `/skills` lists the available skills.
 
-The agent collects the source and target identities, branch names, API versions, owners and acceptance criteria, and asks for approval before target preparation, publication, configuration changes, automation, cutover and archival. It keeps resumable evidence in the run directory, `gh-to-gh-propagation/.migration-runs/<run-id>/` by default, and pauses at a blocker until you choose a resolution. The playbook's [run directory reference](OPERATOR-PLAYBOOK.md#run-directory-reference) describes the inputs, checkpoint and journal, and the [root README](../README.md) helps you choose between the two interfaces. A run is complete only for its agreed scope, once the §15 criteria are met.
+The agent collects the source and target identities, branch names, API versions, owners and acceptance criteria, and asks for approval before target preparation, construction, publication, configuration changes, automation, cutover and archival. It keeps resumable evidence in the run directory, `gh-to-gh-propagation/.migration-runs/<run-id>/` by default, and pauses at a blocker until you choose a resolution. The playbook's [run directory reference](OPERATOR-PLAYBOOK.md#run-directory-reference) describes every file in the run directory, including the inputs, checkpoint and journal, and the [root README](../README.md) helps you choose between the two interfaces. A run is complete only for its agreed scope, once the §15 criteria are met.
