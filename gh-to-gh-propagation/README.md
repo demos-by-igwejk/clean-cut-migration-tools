@@ -142,9 +142,10 @@ If developers need an older commit sequence in the active repository, run a meas
 
 ### Tooling and access
 
-- Git, Git LFS when used, GitHub CLI (`gh`), `jq` 1.6 or later, Bash 3.2 or later, Python 3 for the test suite (§17), and optionally `git-sizer`.
+- Git, Git LFS when used, GitHub CLI (`gh`), `jq` 1.6 or later, Bash 3.2 or later, Python 3.8 or later for runtime helpers, journaling and tests (§17), and optionally `git-sizer`. Native Windows jq must support `--binary`; jq 1.8.2 is exercised by the Windows setup.
 - Authenticated Git transport and `gh auth status --hostname HOST` for both the source host and the target host, each with its own credentials. On GHE.com the host is `SUBDOMAIN.ghe.com`, every account is a managed user account (Enterprise Managed Users is the only identity model), and Git over SSH uses `SUBDOMAIN@SUBDOMAIN.ghe.com:OWNER/REPO.git` ([network details for GHE.com](https://docs.github.com/en/enterprise-cloud@latest/admin/data-residency/network-details-for-ghecom)).
 - Read access to the source and administration and write access to the target. Teams, organization secrets, organization rulesets, runners and policies can need organization-level access.
+- Organization-policy review does not require changing organization settings or giving the migration operator a broad `admin:org` token. Owner-provided policy and integration evidence can cover administrative reads the operator cannot perform; see [playbook A1](OPERATOR-PLAYBOOK.md#a1-review-the-publication-blockers). Repository-level configuration and publication checks still need the corresponding source and target access.
 - An encrypted, access-controlled backup location with room for a full mirror and all LFS objects.
 - A disposable target repository and a test workspace separate from production. Create targets without a README, license or `.gitignore`, and confirm they are empty before the first push (§6.6).
 - GitHub.com, GHE.com and GitHub Enterprise Server (GHES) release on different schedules and can expose different API versions and features. GHE.com has no public repositories and no GitHub Marketplace ([GHE.com feature overview](https://docs.github.com/en/enterprise-cloud@latest/admin/data-residency/feature-overview-for-github-enterprise-cloud-with-data-residency)). Validate every REST endpoint, API version, policy and plan-gated feature against both hosts.
@@ -155,6 +156,33 @@ If developers need an older commit sequence in the active repository, run a meas
 - Never use `git push --mirror` toward the lean target.
 - Never copy secret values into a manifest, terminal output, shell history, issue or log.
 - Preserve the archive. The lean repository does not back it up.
+
+### Windows (Git Bash)
+
+Use Git for Windows' **Git Bash**, with GitHub CLI, native jq and a real Python installation available in that shell. Git LFS and signing tools are required for the corresponding features. Running `bash` from PowerShell can select the Windows WSL launcher, so open Git Bash explicitly. These tools do not require WSL.
+
+From the tooling checkout in Git Bash:
+
+```bash
+# Optional: select an installed Python when python3 is absent or a Windows Store alias.
+export MIGRATION_PYTHON='C:\path\to\Python\python.exe'
+ROOT=$(git rev-parse --show-toplevel)
+source "$ROOT/gh-to-gh-propagation/scripts/runtime.sh"
+bash "$ROOT/gh-to-gh-propagation/scripts/check-runtime.sh"
+migration_python -m unittest discover -s "$ROOT/gh-to-gh-propagation/tests" -v
+```
+
+Omit the `MIGRATION_PYTHON` assignment when `python3 --version` already resolves to the intended interpreter. Keep it exported in every operator shell when an override is needed. The test suite also accepts `MIGRATION_BASH` as an explicit executable override; normally, running the suite from Git Bash selects the correct shell without it. Install missing dependencies through your approved package source; the runtime checks do not install packages or change global configuration.
+
+GitHub CLI authentication and Git Credential Manager authentication are separate. If `gh` can read the repository but Git asks for credentials, a read-only transport check can use the existing CLI login without changing global configuration: `git -c credential.helper= -c 'credential.helper=!gh auth git-credential' ls-remote --refs "$SOURCE_URL"`, with `SOURCE_URL` taken from the API. Apply any selected helper consistently to the operator's Git commands; do not log its credential exchange or put tokens in URLs. A working credential helper does not grant organization policy access.
+
+Every shell script sources `scripts/runtime.sh`. The playbook loads it in S2 and S4 so native Windows jq always emits LF (`--binary`), including process-substitution readers. `migration_path` resolves relative inputs against the run directory and accepts Windows absolute paths. Configuration documents are streamed through stdin, not placed in native command-line arguments, avoiding Windows' command-line length limit. Do not globally disable MSYS argument conversion: actual file arguments need it.
+
+Run and temporary directories use a protected Windows DACL for the current user and SYSTEM. Existing run directories are checked for unexpected allow entries before resuming; Administrators are also permitted. `umask` alone is not a Windows access-control guarantee. The helper changes only the directory it creates or is explicitly asked to protect, never machine-wide policy. A failure to establish or verify access stops execution.
+
+Use a local filesystem and sufficient space for two complete source mirrors, LFS objects and verification clones. Source and target ref names must be representable on that filesystem: Windows rejects reserved names such as `aux`, case-only collisions, and case-insensitive directory-prefix collisions. B2 checks all advertised source refs before cloning; baseline construction checks the selected target and construction refs before writing. Bare repositories preserve trees without checking out Windows-incompatible filenames, but ordinary developer checkouts still have platform constraints. UNC workspaces and arbitrary long paths require a separate representative rehearsal; a short local workspace is preferable.
+
+The same publication, configuration, rollback and owner-approval gates apply on Windows. Passing local tests does not establish access to a hosted repository, a source freeze, configuration parity, or live build/deployment acceptance.
 
 ### Publication blockers: check before construction
 
@@ -349,7 +377,7 @@ Before cutover, a new empty target is the recovery boundary if publication must 
 
 How each gate is checked:
 
-- **Target identity:** `--target-url` must match, exactly and case-sensitively, the `clone_url` or `ssh_url` the API returns for `--target-host` and `--target-repo`, or the `ssh://` form of that `ssh_url`. The script rejects redirected API identities, HTTP Git redirects, and `url.*.insteadOf` or `pushInsteadOf` settings that affect the target. Git and LFS publication use that checked repository, and a different `--target-lfs-url` is rejected. Keep URLs canonical and Git configuration stable for the whole publication window. `--no-api-checks` accepts only a target path starting with `/`, `./` or `../`, or a `file:///` URL.
+- **Target identity:** `--target-url` must match, exactly and case-sensitively, the `clone_url` or `ssh_url` the API returns for `--target-host` and `--target-repo`, or the `ssh://` form of that `ssh_url`. The script rejects redirected API identities, HTTP Git redirects, and `url.*.insteadOf` or `pushInsteadOf` settings that affect the target. Git and LFS publication use that checked repository, and a different `--target-lfs-url` is rejected. Keep URLs canonical and Git configuration stable for the whole publication window. `--no-api-checks` accepts only a target path starting with `/`, `./` or `../`, a `file:///` URL, or a Windows drive-letter or UNC path when running in Git Bash.
 - **Empty target:** create the repository without initial files. A successful `git ls-remote "$TARGET_URL"` prints nothing. The script checks again immediately before pushing and aborts on a lookup failure; an error never counts as an empty target. Empty-ref leases stop the push from updating a branch created concurrently.
 - **Not archived and Actions disabled:** the API must report `archived` and Actions `enabled` as `false`; an unknown value fails. Neither operator path uses `--allow-actions-enabled`. Enable Actions only under approval after §6.8 and parity (§9).
 - **Rules:** the script reads the active rules for both branch names from `rules/branches/<name>`, which includes rules inherited from organization and enterprise rulesets. Any active rule requires `--rules-reviewed`, passed after the owner review in [playbook step A10](OPERATOR-PLAYBOOK.md#a10-review-the-rules-and-integrations). The flag records that review and lifts no rule. A `required_signatures` rule always stops an unsigned build, with or without it.
@@ -836,6 +864,23 @@ The rehearsal passes when both source branches contain their ported changes and 
 
 ## 15. Acceptance checklist
 
+### Choose the size metric and threshold
+
+Agree the size metric and threshold after source inventory and selected-tree review, but before baseline construction. A target-size gate must measure the retained baseline, not just repeat GitHub's source `size` metadata or count repository files.
+
+For the primary comparison, use **Git pack bytes from fresh full mirrors**, recorded by `git count-objects -vH` as `size-pack`. Measure source and target the same way with the same Git version; this includes the Git objects reachable in each mirror and excludes Git LFS payloads. `git rev-list --objects --all --disk-usage` and `rank-blobs.sh` help explain which reachable objects contribute, but the logical object-byte total is not the same metric as compressed pack size. After publication, measure a fresh target mirror, not only the construction repository.
+
+Record LFS separately. Compare the unique LFS payloads required by the approved target trees with the source inventory, verify every referenced payload is fetchable from the target, and apply the destination's storage/quota policy. Do not count Git LFS payload bytes as Git pack bytes. If checkout size or build storage is operationally important, set a separate checkout/workspace limit using a clean clone and include the approved LFS downloads; do not combine it with `size-pack`.
+
+Choose the threshold from the inspected content and a real operating constraint:
+
+1. Measure the complete source mirror and inspect the two approved source trees, their common base, largest blobs, and LFS payloads (B7–B10). Identify the exact content the lean repository must retain for builds and releases.
+2. Select either an absolute maximum in bytes or an explicit percentage of the source's measured `size-pack`. For an absolute limit, include only owner-approved growth headroom and the capacity available to clones and runners. For a percentage, compare source and target using that same `size-pack` metric; do not use GitHub's rounded `size` field as the denominator.
+3. Keep the publisher's hard push-pack check separate: `max_push_bytes` defaults to 2,000,000,000 bytes and must not be raised above the host limit. A passing push limit does not prove a size-reduction goal. GitHub also rejects individual Git blobs above 100 MiB and warns above 50 MiB; review those independently and handle LFS outside the Git-pack threshold.
+4. Approve both the metric and its numeric or percentage threshold before C2. At D1, compare the pack estimate and retained-object inventory with that approval. At E8, measure the fresh target mirror and judge the exact agreed metric. If it misses, stop: do not delete data or change the threshold after seeing the result without the responsible owner's documented approval and a new construction/publication review.
+
+There is no universal safe percentage. For example, “target `size-pack` ≤ 20% of source `size-pack`” is meaningful only if the owner agrees that the selected trees preserve the necessary product content and the resulting absolute target size fits storage and push constraints. If the measured selected trees exceed the proposed limit, revise the content with an approved tree override or approve a justified new threshold before construction; never silently relax it. GitHub's repository `size` metadata is in KiB and is only an intake estimate, not the acceptance measurement.
+
 Archive the source only when every applicable item is checked and its evidence attached:
 
 - [ ] The full source mirror and every LFS object needed for archival recovery are backed up, stored separately and verified readable. Limits on backing up GitHub metadata and configuration are documented.
@@ -899,7 +944,7 @@ Git and GitHub documentation define tool and platform behavior. The branch topol
 
 ## 17. Scripts and tests
 
-The automation is in [`scripts/`](scripts/) and its regression tests are in [`tests/`](tests/). The migration shell scripts accept `--help`, run on Bash 3.2 or later, and need Git, `jq` 1.6 or later, `git-lfs` when LFS is used, and `gh` for GitHub API calls. The Git scripts address their input repository with `--git-dir`. The [playbook](OPERATOR-PLAYBOOK.md) also uses [`check-inputs.jq`](scripts/check-inputs.jq) to list missing or invalid inputs, [`branch-inputs.jq`](scripts/branch-inputs.jq) to read v1 or v2 branch inputs and [`journal.py`](scripts/journal.py) (Python 3) to append non-secret run events.
+The automation is in [`scripts/`](scripts/) and its regression tests are in [`tests/`](tests/). The six migration shell scripts accept `--help`, run on Bash 3.2 or later, and need Git, Python 3.8 or later, `jq` 1.6 or later, `git-lfs` when LFS is used, and `gh` for GitHub API calls. They share [`runtime.sh`](scripts/runtime.sh) and [`runtime.py`](scripts/runtime.py); [`check-runtime.sh`](scripts/check-runtime.sh) checks the selected tools and private temporary-directory support. The Git scripts address their input repository with `--git-dir`. The [playbook](OPERATOR-PLAYBOOK.md) also uses [`check-inputs.jq`](scripts/check-inputs.jq) to list missing or invalid inputs, [`branch-inputs.jq`](scripts/branch-inputs.jq) to read v1 or v2 branch inputs and [`journal.py`](scripts/journal.py) to append non-secret run events.
 
 | Script | Stage | Writes | Exit codes |
 |---|---|---|---|
@@ -916,10 +961,14 @@ The automation is in [`scripts/`](scripts/) and its regression tests are in [`te
 Run the tests from the repository root with Python 3 (standard library only), Git and `jq`:
 
 ```bash
-python3 -m unittest discover -s gh-to-gh-propagation/tests -v
+source gh-to-gh-propagation/scripts/runtime.sh
+bash gh-to-gh-propagation/scripts/check-runtime.sh
+migration_python -m unittest discover -s gh-to-gh-propagation/tests -v
 ```
 
-The 46 tests build disposable Git and Git LFS repositories in temporary directories and run the scripts with `/bin/bash`, or with `bash` from `PATH` when `/bin/bash` does not exist. They replace `gh` with [`tests/mock_gh.py`](tests/mock_gh.py), which serves repository state from a JSON file and logs every call. Publication fault tests use [`tests/mock_git.py`](tests/mock_git.py) to inject ref-listing failures and concurrent branch creation and to route hosted URLs to local repositories, so nothing contacts a GitHub host. The tests isolate global and system Git configuration and use fixed identities and dates; one cache-isolation test supplies its own global LFS storage setting. LFS tests are skipped when `git-lfs` is not installed, and the SSH signing test when `ssh-keygen` is missing. A run with skips has not covered those cases.
+The tests build disposable Git and Git LFS repositories in temporary directories and run the scripts with `/bin/bash` on Unix or Git Bash on Windows, with an optional `MIGRATION_BASH` override. On Windows the harness resolves the selected launcher's underlying Bash executable, preventing the launcher from placing real Git ahead of the fixture shims. They replace `gh` with [`tests/mock_gh.py`](tests/mock_gh.py), which serves repository state from a JSON file and logs every call. Publication fault tests use [`tests/mock_git.py`](tests/mock_git.py) to inject ref-listing failures and concurrent branch creation and to route hosted URLs to local repositories, so nothing contacts a GitHub host. The tests isolate global and system Git configuration and use fixed identities and dates; one cache-isolation test supplies its own global LFS storage setting. LFS tests are skipped when `git-lfs` is not installed, and the SSH signing test when `ssh-keygen` is missing. A run with skips has not covered those cases.
+
+The [CI workflow](../.github/workflows/migration-tests.yml) runs the same suite on Ubuntu, macOS and Windows. Windows coverage includes native jq output, filesystem-safe refs, drive-letter paths, private directory access and configuration documents larger than a native command line. CI is local-fixture coverage, not hosted migration acceptance.
 
 What each test class covers:
 

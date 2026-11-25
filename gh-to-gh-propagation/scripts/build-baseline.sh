@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Inspect two source branch tips and build the minimal synthetic baseline graph.
 set -Eeuo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/runtime.sh"
 
 usage() {
   cat <<'USAGE'
@@ -112,6 +113,8 @@ done
 [[ "$MAIN_BRANCH" != "$MAINT_BRANCH/"* && "$MAINT_BRANCH" != "$MAIN_BRANCH/"* ]] ||
   usage_error "a branch cannot be a directory prefix of the other branch"
 git check-ref-format "$REF_PREFIX/BASE" || usage_error "invalid --ref-prefix"
+migration_check_refs "refs/heads/$MAIN_BRANCH" "refs/heads/$MAINT_BRANCH" \
+  "$REF_PREFIX/BASE" "$REF_PREFIX/heads/$MAIN_BRANCH" "$REF_PREFIX/heads/$MAINT_BRANCH"
 
 g() { git --git-dir="$GIT_DIR_ARG" "$@"; }
 export GIT_NO_REPLACE_OBJECTS=1

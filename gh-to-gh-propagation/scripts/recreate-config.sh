@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Inventory repository configuration and recreate a bounded subset on another repository.
 set -Eeuo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/runtime.sh"
 
 usage() {
   cat <<'USAGE'
@@ -101,8 +102,8 @@ SETTING_FIELDS='["description","homepage","has_issues","has_projects","has_wiki"
 SETTINGS=$(jq -c --argjson f "$SETTING_FIELDS" '. as $r | reduce $f[] as $k ({};
   if ($k == "description" or $k == "homepage") and ($r | has($k)) then . + {($k): ($r[$k] // "")}
   elif $r[$k] != null then . + {($k): $r[$k]} else . end)' <<<"$SOURCE_REPO")
-SETTINGS_UNKNOWN=$(jq -c --argjson f "$SETTING_FIELDS" --argjson s "$SETTINGS" \
-  '$f - ($s | keys) | map("repository." + .)' <<<"null")
+SETTINGS_UNKNOWN=$(jq -c --argjson f "$SETTING_FIELDS" \
+  '$f - keys | map("repository." + .)' <<<"$SETTINGS")
 TOPICS=$(src "repos/$SOURCE/topics" | jq -ce '
   if (.names | type == "array") then .names else error("topics response lacks names") end')
 VARIABLES=$(pages src "repos/$SOURCE/actions/variables?per_page=30" variables | jq -ce '
@@ -157,11 +158,12 @@ while IFS= read -r ENV_NAME; do
       else error("environment variable is missing name or value") end) | sort_by(.name)')
   ENV_SECRETS=$(optional pages src "repos/$SOURCE/environments/$ENC/secrets?per_page=100" secrets |
     jq -c 'if type == "array" then map(.name) | unique else "unavailable" end')
-  ENVIRONMENT_CONFIGS=$(jq -cn --argjson old "$ENVIRONMENT_CONFIGS" --arg name "$ENV_NAME" \
-    --argjson wait "$WAIT_TIMER" --argjson policy "$BRANCH_POLICY" --argjson patterns "$PATTERNS" \
-    --argjson unhandled "$UNHANDLED" --argjson custom "$CUSTOM" \
-    --argjson variables "$ENV_VARIABLES" --argjson secrets "$ENV_SECRETS" \
-    '$old + [{name: $name, wait_timer: $wait, deployment_branch_policy: $policy,
+  ENVIRONMENT_CONFIGS=$(printf '%s\n' "$ENVIRONMENT_CONFIGS" "$WAIT_TIMER" "$BRANCH_POLICY" \
+    "$PATTERNS" "$UNHANDLED" "$CUSTOM" "$ENV_VARIABLES" "$ENV_SECRETS" |
+    jq -cs --arg name "$ENV_NAME" '
+    .[0] as $old | .[1] as $wait | .[2] as $policy | .[3] as $patterns |
+    .[4] as $unhandled | .[5] as $custom | .[6] as $variables | .[7] as $secrets |
+    $old + [{name: $name, wait_timer: $wait, deployment_branch_policy: $policy,
       deployment_branch_patterns: $patterns, unhandled_protection_rule_types: $unhandled,
       custom_protection_rules: $custom, variables: $variables, secret_names: $secrets}]')
 done < <(jq -r '.[]' <<<"$ENV_NAMES")
@@ -172,7 +174,8 @@ target_environments() {
       else error("target environment lacks a valid name") end)'
 }
 build_environment_plan() {
-  jq -cn --argjson source "$ENVIRONMENT_CONFIGS" --argjson target "$1" '
+  printf '%s\n' "$ENVIRONMENT_CONFIGS" "$1" | jq -cs '
+    .[0] as $source | .[1] as $target |
     ($target | map({key: ascii_downcase, value: .}) | from_entries) as $t
     | [$source[] | . as $e | ($e.name | ascii_downcase) as $k | $e + {
         target_name: ($t[$k] // null),
@@ -200,12 +203,12 @@ RULESETS=$(optional src --paginate --slurp "repos/$SOURCE/rulesets?per_page=100&
 TARGET_ACTIONS=$(optional tgt "repos/$TARGET/actions/permissions" |
   jq -r 'if type == "object" and has("enabled") then .enabled else "unknown" end')
 
-INVENTORY=$(jq -n --arg source "$SOURCE_ID" --arg target "$TARGET_ID" \
-  --argjson settings "$SETTINGS" --argjson unknown "$SETTINGS_UNKNOWN" --argjson topics "$TOPICS" \
-  --argjson variables "$VARIABLES" --argjson plan "$ENVIRONMENT_PLAN" \
-  --argjson secrets "$SECRET_NAMES" --argjson org_vars "$ORG_VARIABLE_NAMES" \
-  --argjson org_secrets "$ORG_SECRET_NAMES" --argjson hooks "$WEBHOOKS" \
-  --argjson rulesets "$RULESETS" --arg actions "$TARGET_ACTIONS" '{
+INVENTORY=$(printf '%s\n' "$SETTINGS" "$SETTINGS_UNKNOWN" "$TOPICS" "$VARIABLES" \
+  "$ENVIRONMENT_PLAN" "$SECRET_NAMES" "$ORG_VARIABLE_NAMES" "$ORG_SECRET_NAMES" "$WEBHOOKS" "$RULESETS" |
+  jq -s --arg source "$SOURCE_ID" --arg target "$TARGET_ID" --arg actions "$TARGET_ACTIONS" '
+  .[0] as $settings | .[1] as $unknown | .[2] as $topics | .[3] as $variables |
+  .[4] as $plan | .[5] as $secrets | .[6] as $org_vars | .[7] as $org_secrets |
+  .[8] as $hooks | .[9] as $rulesets | {
     source_repository: $source, target_repository: $target,
     supported: {
       repository_settings: $settings, unknown_settings: $unknown, topics: $topics,
@@ -256,7 +259,7 @@ if [[ "$SETTINGS" != "{}" ]]; then
   log "Updated repository settings: $(jq -r 'keys | join(", ")' <<<"$SETTINGS")."
 fi
 tgt --method PUT "repos/$TARGET/topics" --input - \
-  <<<"$(jq -cn --argjson names "$TOPICS" '{names: $names}')" >/dev/null
+  <<<"$(jq -c '{names: .}' <<<"$TOPICS")" >/dev/null
 log "Replaced target topics with the source topic list."
 
 TARGET_VARIABLES=$(pages tgt "repos/$TARGET/actions/variables?per_page=30" variables |
@@ -300,8 +303,8 @@ while IFS= read -r ROW; do
     [[ -n "$PATTERN" ]] || continue
     RESULT=$(tgt --method POST "repos/$TARGET/environments/$ENC/deployment-branch-policies" \
       --input - <<<"$PATTERN")
-    jq -e --argjson want "$PATTERN" '.name == $want.name and .type == $want.type' \
-      <<<"$RESULT" >/dev/null ||
+    printf '%s\n' "$PATTERN" "$RESULT" |
+      jq -es '.[0] as $want | .[1] | .name == $want.name and .type == $want.type' >/dev/null ||
       fail "target did not confirm a typed policy for '$ENV_NAME'; keep deployments disabled and reconcile"
   done < <(jq -c '.deployment_branch_patterns[]' <<<"$ROW")
   while IFS= read -r VARIABLE; do

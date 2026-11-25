@@ -107,7 +107,7 @@ This is the step-by-step procedure for a clean-cut migration. Follow it by hand 
 ## Rules for every step
 
 - Run commands from the tooling checkout, never from a source or target working tree. Resolve absolute paths once and record them in `state.json`.
-- Use Bash with `set -Eeuo pipefail`, `umask 077` and `GIT_NO_REPLACE_OBJECTS=1`, and leave tracing off.
+- Use Bash with `set -Eeuo pipefail`, `umask 077` and `GIT_NO_REPLACE_OBJECTS=1`, and leave tracing off. On Windows, use Git for Windows' Git Bash, not the Windows `bash.exe` WSL launcher. Follow the [Windows setup](README.md#windows-git-bash) before opening a run.
 - Pass credentials only through `gh` and Git credential helpers, never as command arguments. Leave the global Git identity and credential settings unchanged.
 - Set `PHASE` and `ATTEMPT` as the [journal events](#journal-events) reference describes. Before each command, journal an `intent` with its step, non-secret arguments and destination. Afterwards, journal `pass`, `fail` or `blocked` with the exit code and a numbered evidence reference. [B8](#b8-inspect-the-source-tips) shows the full pattern.
 - Write each attempt's reports to new numbered files.
@@ -137,15 +137,16 @@ set -Eeuo pipefail
 umask 077
 ROOT=$(git rev-parse --show-toplevel)
 SCRIPTS="$ROOT/gh-to-gh-propagation/scripts"
+source "$SCRIPTS/runtime.sh"
 RUNS="$ROOT/gh-to-gh-propagation/.migration-runs"
 [[ ${RUN_ID:?set a unique run ID} =~ ^[a-zA-Z0-9][a-zA-Z0-9_-]*$ ]]
 : "${ACTOR:?set the operator}"
 mkdir -p "$RUNS"
 RUN_DIR="$RUNS/$RUN_ID"
-mkdir "$RUN_DIR"  # Must be new. For an existing run, use resume below.
+migration_private_dir "$RUN_DIR"  # Must be new. For an existing run, use resume below.
 mkdir "$RUN_DIR/logs" "$RUN_DIR/reports"
 PHASE=intake; ATTEMPT=1
-journal() { python3 "$SCRIPTS/journal.py" --run-dir "$RUN_DIR" --actor "$ACTOR" --phase "$PHASE" --attempt "$ATTEMPT" "$@"; }
+journal() { migration_python "$SCRIPTS/journal.py" --run-dir "$RUN_DIR" --actor "$ACTOR" --phase "$PHASE" --attempt "$ATTEMPT" "$@"; }
 journal --event intent --action "Open migration run"
 TEMPLATES="$ROOT/.github/skills/clean-cut-migration/templates"
 cp "$TEMPLATES/inputs.json" "$TEMPLATES/config-exceptions.json" "$RUN_DIR/"
@@ -155,7 +156,7 @@ journal --event pass --action "Opened run and initialized checkpoint" --referenc
 
 The block refuses an existing directory. On success, the run directory holds `inputs.json`, `config-exceptions.json`, `state.json`, `journal.jsonl`, `logs/` and `reports/`, and the journal records the opening.
 
-Keep the run directory private. Git ignores it, but it is not encrypted and is not a durable backup.
+Keep the run directory private. `migration_private_dir` uses mode 0700 on Unix and a protected Windows DACL granting the current user and SYSTEM full control. It does not change machine policy or require administrator access. A permission failure blocks the run. Git ignores the directory, but it is not encrypted and is not a durable backup.
 
 ### S3. Fill in the inputs
 
@@ -173,8 +174,11 @@ umask 077
 export GIT_NO_REPLACE_OBJECTS=1
 ROOT=$(git rev-parse --show-toplevel)
 SCRIPTS="$ROOT/gh-to-gh-propagation/scripts"
+source "$SCRIPTS/runtime.sh"
 : "${RUN_DIR:?use the approved run directory}" "${ACTOR:?set the operator}"
-journal() { python3 "$SCRIPTS/journal.py" --run-dir "$RUN_DIR" --actor "$ACTOR" --phase "$PHASE" --attempt "$ATTEMPT" "$@"; }
+RUN_DIR=$(migration_path "$RUN_DIR")
+migration_check_private_dir "$RUN_DIR"
+journal() { migration_python "$SCRIPTS/journal.py" --run-dir "$RUN_DIR" --actor "$ACTOR" --phase "$PHASE" --attempt "$ATTEMPT" "$@"; }
 logfile() { printf 'logs/%s-%s-%s.log\n' "$1" "$ATTEMPT" "$(date -u +%Y%m%dT%H%M%SZ)"; }
 INPUTS=${INPUTS:-"$RUN_DIR/inputs.json"}
 jq -er -f "$SCRIPTS/check-inputs.jq" "$INPUTS" >/dev/null
@@ -192,11 +196,12 @@ for ref in "$BASE_REF" "$DEV_REF" "refs/heads/$BASE_BRANCH" "refs/heads/$DEV_BRA
 done
 git check-ref-format --branch "$BASE_BRANCH" >/dev/null
 git check-ref-format --branch "$DEV_BRANCH" >/dev/null
+migration_check_refs "refs/heads/$BASE_BRANCH" "refs/heads/$DEV_BRANCH"
 SOURCE_GH_API_VERSION=$(jq -er '.api_versions.source' "$INPUTS")
 TARGET_GH_API_VERSION=$(jq -er '.api_versions.target' "$INPUTS")
 export SOURCE_GH_API_VERSION TARGET_GH_API_VERSION
 EXCEPTIONS=$(jq -er '.exceptions_file' "$INPUTS")
-[[ $EXCEPTIONS == /* ]] || EXCEPTIONS="$RUN_DIR/$EXCEPTIONS"
+EXCEPTIONS=$(migration_path "$EXCEPTIONS" "$RUN_DIR")
 BACKUP="$RUN_DIR/source-archive-backup.git"
 CONSTRUCTION="$RUN_DIR/source-construction.git"
 MANIFEST="$RUN_DIR/lean-baseline-manifest.json"
@@ -206,7 +211,7 @@ BRANCH_ARGS=(--base-branch "$BASE_BRANCH" --development-branch "$DEV_BRANCH"
 
 The block stops while `inputs.json` is incomplete. [`check-inputs.jq`](scripts/check-inputs.jq) prints one line for each missing or invalid field, such as `approval_reference: required`, and `git check-ref-format` then checks the branch and ref names. Correct the file and run the block again. Use real names and references: the check confirms a value's form, not that it is true.
 
-The block also defines `journal`, which appends to the run's journal, and `logfile`, which names a new log file such as `logs/D3-2-20260414T140512Z.log` from the step ID, the attempt and the UTC time.
+The block also defines `journal`, which appends to the run's journal, and `logfile`, which names a new log file such as `logs/D3-2-20260414T140512Z.log` from the step ID, the attempt and the UTC time. The shared runtime selects LF output from native Windows jq, honors `MIGRATION_PYTHON`, resolves relative and absolute exception paths, checks Windows ref-name collisions, and verifies run-directory access. On Windows, an existing run may grant access only to the current user, SYSTEM and Administrators; on Unix it must be operator-owned with no group/other access. An operator handoff may need the owner to provision access before resuming.
 
 ## Resume a run or switch interfaces
 
@@ -240,18 +245,18 @@ Phase: `preparation`. A denied, unreadable or inconclusive check in this stage i
 
 Work through the [publication blocker checklist](README.md#publication-blockers-check-before-construction), and keep it open until publication. For a target that does not exist yet, review the intended organization and enterprise controls and integrations before asking for it to be created.
 
+This review does not require changing organization settings or granting the migration operator organization-admin access. Use existing owner-approved policy and integration evidence when administrative APIs are unavailable. Some read-only organization APIs require broad classic OAuth scopes such as `admin:org`; do not treat that API requirement as a blanket migration prerequisite. Record the evidence source and unresolved items, and keep the affected phase blocked when neither direct reads nor owner-provided evidence establish the required facts.
+
 ### A2. Check the tools and authentication
 
 Check `git`, Bash, `gh`, `jq` and Python 3, plus Git LFS when the source uses it and signing tools when signatures are required:
 
 ```bash
-git --version
-gh --version
-jq --version
+bash "$SCRIPTS/check-runtime.sh"
 gh auth status --hostname "$SOURCE_HOST"
 gh auth status --hostname "$TARGET_HOST"
 log=$(logfile A2)
-python3 -m unittest discover -s "$ROOT/gh-to-gh-propagation/tests" -v 2>&1 | tee "$RUN_DIR/$log"
+migration_python -m unittest discover -s "$ROOT/gh-to-gh-propagation/tests" -v 2>&1 | tee "$RUN_DIR/$log"
 ```
 
 The log keeps the test results, including any skipped test, which counts as not covered. If a tool is missing, report it and ask for approval to install it; do not skip the checks that need it. If authentication fails, have the operator sign in to that host securely and repeat the check. Keep credential and debug output out of the evidence.
@@ -360,6 +365,7 @@ Confirm with the source owner that the freeze is in effect and the backup arrang
 Clone only into new paths. If a path already exists, treat the run as a resume ([R1](#r1-load-the-run)); never delete the path.
 
 ```bash
+git ls-remote --refs "$SOURCE_URL" | migration_check_refs
 git clone --mirror "$SOURCE_URL" "$BACKUP"
 git --git-dir="$BACKUP" fsck --full
 git --git-dir="$BACKUP" rev-list --all | sort -u > "$RUN_DIR/source-original-commit-oids.txt"
@@ -979,7 +985,7 @@ Start from the [template](../.github/skills/clean-cut-migration/templates/inputs
 | `commit_identity.name`, `commit_identity.email` | Author and committer of the baseline commits. They must satisfy the target's commit-metadata rules. | C2 |
 | `signing.required`, `signing.key_reference` | `true` when the target requires signed commits. Leave the key reference blank to sign with the configured key, or give a GPG key ID or SSH key path; never private-key contents. | A10, C2 |
 | `max_push_bytes` | Largest estimated pack to push, default `2000000000`, which is below GitHub's 2 GB push limit. Never raise it to get past a platform limit. | D1, D3 |
-| `size_acceptance.metric`, `size_acceptance.threshold` | How the size reduction is measured and the result it must reach, such as a fresh clone's `size-pack` and at most 20% of the source's. Agree both before construction. | E8 (technical guide §15) |
+| `size_acceptance.metric`, `size_acceptance.threshold` | How the size reduction is measured and the result it must reach. Use the [size metric and threshold guide](README.md#choose-the-size-metric-and-threshold) to compare source and target with the same fresh-mirror Git pack metric, keep LFS separate, and agree both before construction. | E8 (technical guide §15) |
 | `exceptions_file` | Configuration evidence file, default `config-exceptions.json`. A relative path resolves against the run directory. | S4, E4, E5 |
 | `archive_source_after_acceptance` | `true` when archiving the source is in scope. Default `false`. | E9, E10 |
 | `rehearsal_evidence_reference` | The accepted rehearsal's run ID or report. Required for `production`. | S4, every production gate |

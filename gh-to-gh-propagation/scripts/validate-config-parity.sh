@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Compare a declared subset of repository configuration between two repositories.
 set -Eeuo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/runtime.sh"
 
 usage() {
   cat <<'USAGE'
@@ -168,17 +169,19 @@ collect() {
       variables | jq -c 'if type == "array" then map({name, value}) | sort_by(.name) else null end')
     env_secrets=$(optional pages "$side" "repos/$repo/environments/$enc/secrets?per_page=100" \
       secrets | jq -c 'if type == "array" then map(.name) | unique else null end')
-    envs=$(jq -cn --argjson old "$envs" --argjson base "$base" --argjson p "$patterns" \
-      --argjson c "$custom" --argjson v "$env_vars" --argjson s "$env_secrets" '
+    envs=$(printf '%s\n' "$envs" "$base" "$patterns" "$custom" "$env_vars" "$env_secrets" |
+      jq -cs '
+      .[0] as $old | .[1] as $base | .[2] as $p | .[3] as $c | .[4] as $v | .[5] as $s |
       $old + [$base
         + (if $p == null then {} else {deployment_branch_patterns: $p} end)
         + (if $c == null then {} else {custom_protection_rules: $c} end)
         + (if $v == null then {} else {variables: $v} end)
         + (if $s == null then {} else {secrets: $s} end)]')
   done < <(jq -r '.[]' <<<"$env_names")
-  DOC=$(jq -cn --argjson repo "$repo_json" --argjson fields "$SETTING_FIELDS" \
-    --argjson topics "$topics" --argjson variables "$variables" --argjson secrets "$secrets" \
-    --argjson org_vars "$org_vars" --argjson org_secrets "$org_secrets" --argjson envs "$envs" '
+  DOC=$(printf '%s\n' "$repo_json" "$topics" "$variables" "$secrets" "$org_vars" "$org_secrets" "$envs" |
+    jq -cs --argjson fields "$SETTING_FIELDS" '
+    .[0] as $repo | .[1] as $topics | .[2] as $variables | .[3] as $secrets |
+    .[4] as $org_vars | .[5] as $org_secrets | .[6] as $envs |
     {identity: ($repo.html_url // "" | ascii_downcase | sub("^[a-z]+://"; "")),
      repository: (reduce $fields[] as $k ({};
        if ($repo | has($k)) then
@@ -196,12 +199,13 @@ SRC_ID=$(jq -r '.identity' <<<"$SRC_DOC")
 DST_ID=$(jq -r '.identity' <<<"$DST_DOC")
 [[ -n "$SRC_ID" && "$SRC_ID" != "$DST_ID" ]] || usage_error "source and target resolve to the same repository"
 
-REPORT_JSON=$(jq -n --argjson S "$SRC_DOC" --argjson D "$DST_DOC" \
+REPORT_JSON=$(printf '%s\n' "$SRC_DOC" "$DST_DOC" | jq -s \
   --argjson fields "$SETTING_FIELDS" --argjson required "$REQUIRED_MANUAL" \
   --slurpfile ex "$EXCEPTIONS" '
   def t($item; $sk; $dk; $s; $d; $show): {item: $item, sk: $sk, dk: $dk, s: $s, d: $d, show: $show};
   def common($a; $b): $a - ($a - $b);
   def value_of($list; $n): [$list[] | select(.name == $n) | .value][0];
+  .[0] as $S | .[1] as $D |
   ["wait_timer", "deployment_branch_policy", "deployment_branch_patterns",
    "protection_rule_types", "prevent_self_review", "custom_protection_rules"] as $envfields
   | ($ex[0].intentional_differences // {}) as $intentional

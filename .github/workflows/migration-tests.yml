@@ -1,0 +1,39 @@
+name: Migration script tests
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        id: python
+        with:
+          python-version: '3.12'
+      - name: Check runtime and run regressions
+        shell: bash
+        env:
+          MIGRATION_PYTHON: ${{ steps.python.outputs.python-path }}
+          PYTHONDONTWRITEBYTECODE: '1'
+        run: |
+          set -Eeuo pipefail
+          source gh-to-gh-propagation/scripts/runtime.sh
+          if [[ "$OSTYPE" == msys* ]]; then
+            export MIGRATION_BASH="$(cygpath -w "$(command -v bash)")"
+          fi
+          for script in gh-to-gh-propagation/scripts/*.sh; do
+            bash -n "$script"
+          done
+          bash gh-to-gh-propagation/scripts/check-runtime.sh
+          git lfs version
+          migration_python -m unittest discover -s gh-to-gh-propagation/tests -v

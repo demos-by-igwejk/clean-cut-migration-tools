@@ -2,13 +2,14 @@
 
 Run: python3 -m unittest discover -s gh-to-gh-propagation/tests -v
 Requires git and jq; LFS tests are skipped when git-lfs is absent. Scripts run under
-/bin/bash so macOS Bash 3.2 compatibility is exercised. GitHub API calls go to
+/bin/bash on Unix and Git Bash on Windows. GitHub API calls go to
 mock_gh.py; nothing contacts a real GitHub host.
 """
 import hashlib
 import json
 import os
 import shutil
+import stat
 import subprocess
 import sys
 import tempfile
@@ -17,7 +18,12 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 SCRIPTS = HERE.parent / "scripts"
-BASH = "/bin/bash" if Path("/bin/bash").exists() else shutil.which("bash")
+BASH = os.environ.get("MIGRATION_BASH") or (
+    "/bin/bash" if os.name != "nt" and Path("/bin/bash").exists() else shutil.which("bash"))
+if os.name == "nt" and BASH:
+    # Git for Windows' launcher prepends real Git ahead of the fixture shims.
+    BASH = subprocess.run([BASH, "-c", 'cygpath -w "$BASH"'], check=True,
+                          capture_output=True, encoding="utf-8").stdout.strip()
 REAL_GIT = shutil.which("git")
 EXAMPLE_BRANCHES = ("--main-branch", "main", "--maint-branch", "26A")
 HAS_LFS = subprocess.run(["git", "lfs", "version"], capture_output=True).returncode == 0
@@ -32,6 +38,7 @@ BASE_ENV = {
     "GIT_AUTHOR_DATE": "2026-01-01T00:00:00Z",
     "GIT_COMMITTER_DATE": "2026-01-01T00:00:00Z",
     "GIT_TERMINAL_PROMPT": "0",
+    "MIGRATION_PYTHON": sys.executable,
 }
 MANUAL = ["secret_values", "environment_protection_and_tag_policies",
           "branch_protection_and_rulesets", "permissions_and_teams",
@@ -43,15 +50,28 @@ EVIDENCE = {"status": "verified", "owner": "owner", "evidence": "fixture evidenc
 
 
 def run(args, env=None, input=None, check=True):
-    result = subprocess.run([str(a) for a in args], input=input, text=True,
+    result = subprocess.run([str(a) for a in args],
+                            input=input.encode("utf-8") if input is not None else None,
                             capture_output=True, env=env or BASE_ENV)
+    result.stdout = result.stdout.decode("utf-8").replace("\r\n", "\n")
+    result.stderr = result.stderr.decode("utf-8").replace("\r\n", "\n")
     if check and result.returncode:
         raise AssertionError(f"{args} -> {result.returncode}\n{result.stdout}\n{result.stderr}")
     return result
 
 
 def script(name, *args, env=None, input=None):
-    return run([BASH, SCRIPTS / name, *args], env=env, input=input, check=False)
+    return run([BASH, (SCRIPTS / name).as_posix(), *args], env=env, input=input, check=False)
+
+
+def remove_tree(path):
+    def retry_readonly(function, name, exc):
+        if not isinstance(exc[1], PermissionError):
+            raise exc[1]
+        os.chmod(name, stat.S_IWRITE | stat.S_IREAD)
+        function(name)
+    if path.exists():
+        shutil.rmtree(path, onerror=retry_readonly)
 
 
 def lfs_pointer(content):
@@ -64,7 +84,7 @@ def store_lfs(git_dir, content):
     oid = hashlib.sha256(content.encode()).hexdigest()
     path = Path(git_dir) / "lfs" / "objects" / oid[:2] / oid[2:4] / oid
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(content)
+    path.write_bytes(content.encode("utf-8"))
     return path
 
 
@@ -139,7 +159,7 @@ def source_repo(root, relation="diverged", main_files=None, maint_files=None, ba
 class GitTestCase(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="lean-tests-"))
-        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(remove_tree, self.tmp)
 
     def build(self, src, manifest=None, *extra, main=None, maint=None, branches=EXAMPLE_BRANCHES):
         manifest = manifest or self.tmp / "manifest.json"
@@ -152,21 +172,23 @@ class GitTestCase(unittest.TestCase):
     def publish(self, src, target, *extra, manifest=None, env=None, target_url=None):
         return script("publish-baseline.sh", "--manifest", manifest or self.tmp / "manifest.json",
                       "--git-dir", src.path, "--source-url", src.path,
-                      "--target-url", target_url or f"file://{target.path}", *extra, env=env)
+                      "--target-url", target_url or target.path.as_uri(), *extra, env=env)
 
     def mock_git(self, state, env=None):
-        state.setdefault("target_url", f"file://{self.tmp / 'target.git'}")
+        state.setdefault("target_url", (self.tmp / "target.git").as_uri())
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir(exist_ok=True)
         wrapper = bin_dir / "git"
-        wrapper.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{HERE / "mock_git.py"}" "$@"\n')
+        wrapper.write_bytes(
+            f'#!/bin/sh\nexec "{Path(sys.executable).as_posix()}" "{(HERE / "mock_git.py").as_posix()}" "$@"\n'
+            .encode("utf-8"))
         wrapper.chmod(0o755)
         self.git_state_file = self.tmp / "git-state.json"
         self.git_log_file = self.tmp / "git-log.jsonl"
         self.git_state_file.write_text(json.dumps(state))
         self.git_log_file.write_text("")
         env = env or BASE_ENV
-        return {**env, "PATH": f"{bin_dir}:{env['PATH']}", "REAL_GIT": REAL_GIT,
+        return {**env, "PATH": f"{bin_dir}{os.pathsep}{env['PATH']}", "REAL_GIT": REAL_GIT,
                 "MOCK_GIT_STATE": str(self.git_state_file), "MOCK_GIT_LOG": str(self.git_log_file)}
 
     def git_pushes(self):
@@ -175,7 +197,7 @@ class GitTestCase(unittest.TestCase):
 
     def mirror(self, target):
         path = self.tmp / f"mirror-{len(list(self.tmp.glob('mirror-*')))}.git"
-        run(["git", "clone", "-q", "--mirror", f"file://{target.path}", path])
+        run(["git", "clone", "-q", "--mirror", target.path.as_uri(), path])
         return path
 
     def published(self, relation="diverged", **files):
@@ -192,7 +214,7 @@ class GitTestCase(unittest.TestCase):
 
     def source_commits(self, src):
         path = self.tmp / "source-commits.txt"
-        path.write_text(src.git("rev-list", "--exclude=refs/migration/*", "--all") + "\n")
+        path.write_bytes((src.git("rev-list", "--exclude=refs/migration/*", "--all") + "\n").encode("utf-8"))
         return path
 
 
@@ -209,6 +231,18 @@ class RankBlobsTests(GitTestCase):
 
 
 class BuildBaselineTests(GitTestCase):
+    @unittest.skipUnless(os.name == "nt", "Windows filesystem constraint")
+    def test_windows_ref_collisions_fail_before_construction(self):
+        src = source_repo(self.tmp)
+        for base, development in [("main", "Main"), ("aux", "dev"), ("Dev", "dev/next")]:
+            with self.subTest(base=base, development=development):
+                result = self.build(src, branches=(
+                    "--base-branch", base, "--development-branch", development,
+                    "--main-ref", "refs/heads/main", "--maint-ref", "refs/heads/26A"))
+                self.assertEqual(result.returncode, 1, result.stderr)
+                self.assertIn("Windows", result.stderr)
+                self.assertFalse(any(ref.startswith("refs/migration/") for ref in src.refs()))
+
     def inspect(self, src):
         result = script("build-baseline.sh", "inspect", "--git-dir", src.path, *EXAMPLE_BRANCHES)
         values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
@@ -219,7 +253,7 @@ class BuildBaselineTests(GitTestCase):
                                       ("maint-ancestor", 0, 2), ("diverged", 0, 3),
                                       ("criss-cross", 1, None), ("no-merge-base", 1, None)]:
             with self.subTest(relation=relation):
-                shutil.rmtree(self.tmp / "source.git", True)
+                remove_tree(self.tmp / "source.git")
                 (self.tmp / "manifest.json").unlink(missing_ok=True)
                 src = source_repo(self.tmp, relation)
                 result, values = self.inspect(src)
@@ -265,7 +299,7 @@ class BuildBaselineTests(GitTestCase):
         self.assertEqual(self.build(src).returncode, 1)
         self.assertEqual((self.tmp / "manifest.json").read_text(), manifest)
         shallow = self.tmp / "shallow.git"
-        run(["git", "clone", "-q", "--bare", "--depth", "1", f"file://{src.path}", shallow])
+        run(["git", "clone", "-q", "--bare", "--depth", "1", src.path.as_uri(), shallow])
         result = script("build-baseline.sh", "inspect", "--git-dir", shallow, *EXAMPLE_BRANCHES)
         self.assertEqual(result.returncode, 1)
         self.assertIn("shallow", result.stderr)
@@ -302,7 +336,7 @@ class BuildBaselineTests(GitTestCase):
         manifest = json.loads((self.tmp / "manifest.json").read_text())
         self.assertTrue(manifest["signed"])
         signers = self.tmp / "allowed"
-        signers.write_text("fixture@example.invalid " + (self.tmp / "key.pub").read_text())
+        signers.write_bytes(("fixture@example.invalid " + (self.tmp / "key.pub").read_text()).encode("utf-8"))
         src.git("-c", f"gpg.ssh.allowedSignersFile={signers}", "verify-commit",
                 manifest["target_refs"]["refs/heads/main"])
 
@@ -348,15 +382,15 @@ class PublishTests(GitTestCase):
         src = source_repo(self.tmp)
         self.assertEqual(self.build(src).returncode, 0)
         target = Repo(self.tmp / "target.git")
-        dry = self.publish(src, target, "--no-api-checks")
+        dry = self.publish(src, target, "--no-api-checks", target_url=str(target.path))
         self.assertEqual(dry.returncode, 0, dry.stderr)
         self.assertIn("DRY RUN", dry.stdout)
         self.assertEqual(target.refs(), {})
-        applied = self.publish(src, target, "--no-api-checks", "--apply")
+        applied = self.publish(src, target, "--no-api-checks", "--apply", target_url=str(target.path))
         self.assertEqual(applied.returncode, 0, applied.stderr)
         manifest = json.loads((self.tmp / "manifest.json").read_text())
         self.assertEqual(target.refs(), manifest["target_refs"])
-        again = self.publish(src, target, "--no-api-checks", "--apply")
+        again = self.publish(src, target, "--no-api-checks", "--apply", target_url=str(target.path))
         self.assertEqual(again.returncode, 1)
         self.assertIn("not empty", again.stderr)
 
@@ -365,7 +399,7 @@ class PublishTests(GitTestCase):
         self.assertEqual(self.build(src).returncode, 0)
         target = Repo(self.tmp / "target.git")
         hook = target.path / "hooks" / "update"
-        hook.write_text('#!/bin/sh\n[ "$1" = "refs/heads/26A" ] && exit 1\nexit 0\n')
+        hook.write_bytes(b'#!/bin/sh\n[ "$1" = "refs/heads/26A" ] && exit 1\nexit 0\n')
         hook.chmod(0o755)
         result = self.publish(src, target, "--no-api-checks", "--apply")
         self.assertEqual(result.returncode, 1)
@@ -401,13 +435,15 @@ class MockGhMixin:
         bin_dir = self.tmp / "bin"
         bin_dir.mkdir(exist_ok=True)
         gh = bin_dir / "gh"
-        gh.write_text(f'#!/bin/sh\nexec "{sys.executable}" "{HERE / "mock_gh.py"}" "$@"\n')
+        gh.write_bytes(
+            f'#!/bin/sh\nexec "{Path(sys.executable).as_posix()}" "{(HERE / "mock_gh.py").as_posix()}" "$@"\n'
+            .encode("utf-8"))
         gh.chmod(0o755)
         self.state_file = self.tmp / "gh-state.json"
         self.log_file = self.tmp / "gh-log.jsonl"
         self.state_file.write_text(json.dumps(state))
         self.log_file.write_text("")
-        return {**BASE_ENV, "PATH": f"{bin_dir}:{BASE_ENV['PATH']}",
+        return {**BASE_ENV, "PATH": f"{bin_dir}{os.pathsep}{BASE_ENV['PATH']}",
                 "MOCK_GH_STATE": str(self.state_file), "MOCK_GH_LOG": str(self.log_file)}
 
     def calls(self):
@@ -468,7 +504,7 @@ class PublishApiTests(GitTestCase, MockGhMixin):
         url = "https://tgt.example/org/lean.git"
         record = repo_record("tgt.example", "org/lean", branch_rules={"dev/next": [{"type": "pull_request"}]})
         env = self.mock_env({"hosts": {"tgt.example": {"repos": {"org/lean": record}}}})
-        env = self.mock_git({"transports": {url: f"file://{target.path}"}}, env)
+        env = self.mock_git({"transports": {url: target.path.as_uri()}}, env)
         def publish(*flags):
             return self.publish(src, target, "--target-host", "tgt.example", "--target-repo",
                                 "org/lean", *flags, env=env, target_url=url)
@@ -495,7 +531,7 @@ class PublishApiTests(GitTestCase, MockGhMixin):
             src.git("config", key, value)
         host = target_record["repo"]["html_url"].split("/")[2]
         env = self.mock_env({"hosts": {host: {"repos": {"org/lean": target_record}}}})
-        env = self.mock_git({"transports": {target_url: f"file://{target.path}"}}, env)
+        env = self.mock_git({"transports": {target_url: target.path.as_uri()}}, env)
         return self.publish(src, target, "--target-host", host,
                             "--target-repo", "org/lean", *extra, env=env, target_url=target_url)
 
@@ -508,7 +544,7 @@ class PublishApiTests(GitTestCase, MockGhMixin):
                 self.assertIn("does not match the API-checked repository", result.stderr)
                 self.assertEqual(self.git_pushes(), [])
                 self.assertEqual(Repo(self.tmp / "target.git").refs(), {})
-                shutil.rmtree(self.tmp / "target.git")
+                remove_tree(self.tmp / "target.git")
 
     def test_rewritten_push_destination_is_rejected(self):
         for setting in ("insteadOf", "pushInsteadOf"):
@@ -520,7 +556,7 @@ class PublishApiTests(GitTestCase, MockGhMixin):
                 self.assertIn("Git URL rewrite affects the target", result.stderr)
                 self.assertEqual(self.git_pushes(), [])
                 run(["git", f"--git-dir={self.tmp / 'source.git'}", "config", "--unset", key])
-                shutil.rmtree(self.tmp / "target.git")
+                remove_tree(self.tmp / "target.git")
 
     def test_canonical_https_and_ghe_ssh_destinations_can_publish(self):
         for url in ("https://tgt.example/org/lean.git", "target-sub@target-sub.ghe.com:org/lean.git",
@@ -534,7 +570,7 @@ class PublishApiTests(GitTestCase, MockGhMixin):
                 self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
                 self.assertEqual(len(self.git_pushes()), 1)
                 self.assertEqual(len(Repo(self.tmp / "target.git").refs()), 2)
-                shutil.rmtree(self.tmp / "target.git")
+                remove_tree(self.tmp / "target.git")
 
     def test_no_api_checks_cannot_publish_to_hosted_target(self):
         result = self.run_checks(repo_record("tgt.example", "org/lean"), "--no-api-checks", "--apply")
@@ -548,15 +584,15 @@ class PublishApiTests(GitTestCase, MockGhMixin):
         self.assertIn("GitHub Actions", enabled.stderr)
         rules = {"main": [{"type": "pull_request"}], "26A": [{"type": "required_signatures"}]}
         ruled = repo_record("tgt.example", "org/lean", branch_rules=rules)
-        shutil.rmtree(self.tmp / "source.git"); shutil.rmtree(self.tmp / "target.git")
+        remove_tree(self.tmp / "source.git"); remove_tree(self.tmp / "target.git")
         (self.tmp / "manifest.json").unlink()
         unsigned = self.run_checks(ruled, "--rules-reviewed")
         self.assertEqual(unsigned.returncode, 1)
         self.assertIn("signed", unsigned.stderr)
         ruled["branch_rules"] = {"main": [{"type": "pull_request"}]}
-        shutil.rmtree(self.tmp / "target.git")
+        remove_tree(self.tmp / "target.git")
         self.assertEqual(self.run_checks(ruled).returncode, 1)
-        shutil.rmtree(self.tmp / "target.git")
+        remove_tree(self.tmp / "target.git")
         ok = self.run_checks(ruled, "--rules-reviewed")
         self.assertEqual(ok.returncode, 0, ok.stderr)
         self.assertTrue(all(c["host"] == "tgt.example" for c in self.calls()))
@@ -579,7 +615,7 @@ class VerifyTests(GitTestCase):
 
     def test_source_overlap_fails(self):
         src, target = self.published()
-        src.git("push", "-q", f"file://{target.path}",
+        src.git("push", "-q", target.path.as_uri(),
                 src.rev("refs/heads/main") + ":refs/heads/leak")
         result = self.verify(self.mirror(target), "--source-commits", self.source_commits(src))
         self.assertEqual(result.returncode, 1)
@@ -622,7 +658,7 @@ class LfsTests(GitTestCase):
 
     def verify_lfs(self, src, target):
         return self.verify(self.mirror(target), "--source-commits", self.source_commits(src),
-                           "--lfs-url", f"file://{target.path}")
+                           "--lfs-url", target.path.as_uri())
 
     def test_publish_uploads_and_verify_passes(self):
         src, good = self.lfs_source()
@@ -650,20 +686,20 @@ class LfsTests(GitTestCase):
     def test_missing_target_object_fails(self):
         src, good = self.lfs_source()
         target = self.publish_lfs(src)
-        shutil.rmtree(target.path / "lfs")
+        remove_tree(target.path / "lfs")
         result = self.verify_lfs(src, target)
         self.assertEqual(result.returncode, 1, result.stdout)
 
     def test_shared_lfs_cache_cannot_mask_missing_target_object(self):
         src, _ = self.lfs_source()
         target = self.publish_lfs(src)
-        shutil.rmtree(target.path / "lfs")
+        remove_tree(target.path / "lfs")
         # The file:// server runs locally too; keep its storage separate from the client's global cache.
         target.git("config", "lfs.storage", str(target.path / "lfs"))
         global_config = self.tmp / "global-config"
         run(["git", "config", "--file", global_config, "lfs.storage", src.path / "lfs"])
         result = self.verify(self.mirror(target), "--source-commits", self.source_commits(src),
-                             "--lfs-url", f"file://{target.path}",
+                             "--lfs-url", target.path.as_uri(),
                              env={**BASE_ENV, "GIT_CONFIG_GLOBAL": str(global_config)})
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("FAIL   lfs-fetch", result.stdout)
@@ -679,7 +715,7 @@ class LfsTests(GitTestCase):
         self.assertEqual(result.returncode, 0, result.stdout)
         base = json.loads((self.tmp / "manifest.json").read_text())["baseline"]["base"]["commit"]
         self.assertIn("PASS   lfs-fsck." + base, result.stdout)
-        shutil.rmtree(target.path / "lfs")
+        remove_tree(target.path / "lfs")
         self.assertEqual(self.verify_lfs(src, target).returncode, 1)
 
     def test_invalid_pointer_on_maintenance_branch_fails(self):
@@ -693,10 +729,10 @@ class LfsTests(GitTestCase):
     def test_lfsconfig_cannot_redirect_verification(self):
         decoy = Repo(self.tmp / "decoy.git")
         src, good = self.lfs_source(
-            base_extra={".lfsconfig": f"[lfs]\n\turl = file://{decoy.path}\n"})
+            base_extra={".lfsconfig": f"[lfs]\n\turl = {decoy.path.as_uri()}\n"})
         store_lfs(decoy.path, good)
         target = self.publish_lfs(src, "--lfsconfig-reviewed")
-        shutil.rmtree(target.path / "lfs")
+        remove_tree(target.path / "lfs")
         result = self.verify_lfs(src, target)
         self.assertEqual(result.returncode, 1, result.stdout)
         self.assertIn("REVIEW lfsconfig", result.stdout)
@@ -711,6 +747,16 @@ class RecreateConfigTests(GitTestCase, MockGhMixin):
                 "--source-host", "src.example", "--target-host", "tgt.example"]
         return script("recreate-config.sh", *args, *(["--apply"] if apply else []),
                       env=env, input=self.CONFIRM)
+
+    def test_large_configuration_is_streamed_without_logging_values(self):
+        variables = [{"name": f"VAR_{i}", "value": "synthetic-private-value-" * 100} for i in range(40)]
+        source = repo_record("src.example", "org/source", variables=variables)
+        source["environments"] = {"staging": environment(variables=variables)}
+        result = self.recreate(two_hosts(source), apply=False)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("VAR_39", result.stdout)
+        self.assertNotIn("synthetic-private-value-", result.stdout + result.stderr)
+        self.assertEqual(self.writes(), [])
 
     def test_case_variant_environment_is_not_overwritten(self):
         state = two_hosts()
@@ -850,6 +896,17 @@ class ParityTests(GitTestCase, MockGhMixin):
                         "--target-host", "tgt.example", "--exceptions", path,
                         "--report", report, env=env)
         return result, (json.loads(report.read_text()) if report.exists() else None)
+
+    def test_large_configuration_is_compared_without_command_line_payloads(self):
+        variables = [{"name": f"VAR_{i}", "value": "synthetic-private-value-" * 100} for i in range(40)]
+        source = repo_record("src.example", "org/source", variables=variables,
+                             environments={"prod": environment(variables=variables)})
+        target = repo_record("tgt.example", "org/target", variables=variables,
+                             environments={"prod": environment(variables=variables)})
+        result, report = self.parity(two_hosts(source, target))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("actions.environments.prod.variables.value.VAR_39", report["matches"])
+        self.assertNotIn("synthetic-private-value-", result.stdout + json.dumps(report))
 
     def test_matching_configuration_passes(self):
         state = two_hosts()

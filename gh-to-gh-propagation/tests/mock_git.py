@@ -36,4 +36,4 @@ if any(op in args for op in ("ls-remote", "push", "lfs")):
     if any("https://" in arg or "@tgt.example:" in arg or "ssh://" in arg for arg in args):
         print("fatal: unmocked network transport", file=sys.stderr)
         sys.exit(128)
-os.execv(os.environ["REAL_GIT"], [os.environ["REAL_GIT"], *args])
+sys.exit(subprocess.run([os.environ["REAL_GIT"], *args]).returncode)

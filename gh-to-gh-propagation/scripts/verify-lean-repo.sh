@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Verify a fresh mirror of the published target against the baseline manifest.
 set -Eeuo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/runtime.sh"
 
 usage() {
   cat <<'USAGE'
@@ -75,7 +76,7 @@ export GIT_NO_REPLACE_OBJECTS=1
 g() { git --git-dir="$REPO" "$@"; }
 g rev-parse --git-dir >/dev/null 2>&1 || usage_error "not a Git repository: $REPO"
 
-TMP=$(mktemp -d)
+TMP=$(migration_mktemp)
 trap 'rm -rf "$TMP"' EXIT
 RESULTS="$TMP/results.tsv"
 : >"$RESULTS"

@@ -43,6 +43,10 @@ For a new run, follow playbook steps [S1 to S4](../../../gh-to-gh-propagation/OP
 - **S3.** Collect the inputs below and write them to `inputs.json`.
 - **S4.** Run the S4 block at the start of every shell call. It runs `check-inputs.jq`, which lists each missing or malformed field, then reads the branches with the shared reader, which accepts v2 inputs and recorded v1 runs. Ask the operator for each listed field rather than guessing a value.
 
+On Windows, use Git for Windows' Git Bash, never the Windows WSL launcher. Follow the [Windows setup](../../../gh-to-gh-propagation/README.md#windows-git-bash), load `scripts/runtime.sh` in S2 and S4, and honor the explicit `MIGRATION_PYTHON` override. The shared helpers select binary-mode jq, create private run and temporary directories with Windows DACLs, normalize paths and reject Windows ref collisions. Run `check-runtime.sh` in A2. A failed runtime or ACL check blocks execution; do not disable it.
+
+S4 verifies the existing run directory's permissions. On Windows, only the current user, SYSTEM and Administrators may have allow entries; on Unix, the operator must own the directory and group/other access must be absent. Have the owner provision handoff access rather than bypassing the check. Resolve absolute and relative exception paths with `migration_path`, including drive-letter paths.
+
 Git ignores the run directory, but it is neither encrypted nor a backup, so keep its permissions restrictive and copy evidence to the approved backup and retention destination. Offer optional path overrides for the input and exceptions files, and ask for file paths, never pasted contents. A relative `exceptions_file` path resolves against the run directory.
 
 Collect:
@@ -53,7 +57,7 @@ Collect:
 | Target preparation | An existing empty target, or permission to create one; its visibility, default branch, owners and access model. Creation defaults to off and visibility to private. |
 | Branches and content | Both target branch names, always asked for and never inferred: base (the intended default branch) and development. Full source refs when they differ from the target names. Approved commits and trees come after inspection. |
 | Platform and identity | Source and target REST API versions, commit author and committer, whether signing is required, and a signing-key reference if it is. The scripts default to API version `2026-03-10`; confirm that each host supports the version used. |
-| Acceptance | Size metric and threshold, source freeze window and accountable owner, backup destination and readability evidence, CI, build and deployment checks, rollback owner, and hosted rehearsal evidence before production. |
+| Acceptance | Size metric and threshold (use the [guide](../../../gh-to-gh-propagation/README.md#choose-the-size-metric-and-threshold)), source freeze window and accountable owner, backup destination and readability evidence, CI, build and deployment checks, rollback owner, and hosted rehearsal evidence before production. |
 | Completion | Whether to archive the source (default no). This preference does not approve archival. |
 
 Put the non-secret machine-readable values in `inputs.json`, following the playbook's [field reference](../../../gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#inputsjson-fields), and the remaining owner decisions in `state.json`. Tell the operator that the operator name, approval reference and commit identity are published in every baseline commit. Take canonical URLs and numeric repository IDs from the API rather than accepting arbitrary push destinations.
@@ -87,6 +91,8 @@ Playbook steps [A1 to A10](../../../gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#st
 
 Work through the [publication blocker checklist](../../../gh-to-gh-propagation/README.md#publication-blockers-check-before-construction) before building: the intended destination's policies before the target is created, then both branches' effective rules on the actual empty target (A1).
 
+The A1 review does not authorize organization-setting changes or require the operator to gain organization-admin access. Existing owner-approved policy and integration evidence can satisfy it when administrative APIs are unreadable. A broad classic OAuth scope required by an organization read endpoint, such as `admin:org`, is not a blanket prerequisite for the migration scripts. Record the evidence source and unresolved items; missing direct access alone is not a blocker when adequate owner-provided evidence exists, but unknown required facts remain blockers.
+
 Check host and API support on both sides, local space for two full mirrors plus LFS, the source freeze arrangements and, for production, the rehearsal evidence. Run the local regression suite before a new execution, and record skipped tests as not covered (A2). Never start a hosted migration only to test this skill.
 
 Read both canonical repository identities and the source branches without changing anything (A3 and A4). The same `OWNER/REPO` on two hosts is valid; the same resolved repository on both sides is not. A 404 can mean either that the repository is missing or that you lack access to it.
@@ -99,7 +105,7 @@ Create the target only with that approval, and without initial files (A6). Confi
 
 Playbook steps [B1 to B11](../../../gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#stage-b-capture-the-frozen-source).
 
-Confirm with the operator that the source freeze is in effect (B1). Create the separate backup and construction mirrors, check their integrity and that their refs match, and generate the source commit list from the backup, which never receives construction refs (B2). Inventory the source refs (B3), and inventory and back up the required LFS objects, allowing for source endpoint overrides (B4 and B5). A full backup with recovery evidence is mandatory; copying Git objects backs up neither LFS content nor GitHub metadata (B6).
+Confirm with the operator that the source freeze is in effect (B1). Check the source's advertised refs with `migration_check_refs` before cloning on Windows. Create the separate backup and construction mirrors, check their integrity and that their refs match, and generate the source commit list from the backup, which never receives construction refs (B2). Inventory the source refs (B3), and inventory and back up the required LFS objects, allowing for source endpoint overrides (B4 and B5). A full backup with recovery evidence is mandatory; copying Git objects backs up neither LFS content nor GitHub metadata (B6).
 
 Measure the archive (B7), then inspect both branches, their best merge base, retained blob sizes, `.lfsconfig`, submodules and archive references (B8 to B10). Present each large file and archive reference for an owner decision, and journal it (B11).
 

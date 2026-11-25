@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Preflight and atomically publish the approved baseline refs to an empty target.
 set -Eeuo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/runtime.sh"
 
 usage() {
   cat <<'USAGE'
@@ -99,7 +100,7 @@ g() { git --git-dir="$GIT_DIR_ARG" "$@"; }
 g rev-parse --git-dir >/dev/null 2>&1 || fail "not a Git repository: $GIT_DIR_ARG"
 
 # Reject applicable fetch/push rewrites so checks and writes use this exact URL.
-TMP=$(mktemp -d)
+TMP=$(migration_mktemp)
 trap 'rm -rf "$TMP"' EXIT
 rc=0
 g config --null --get-regexp '^url\..*\.(insteadof|pushinsteadof)$' >"$TMP/rewrites" || rc=$?
@@ -136,6 +137,9 @@ if ((API_CHECKS)); then
 else
   case "$TARGET_URL" in
     /*|./*|../*|file:///*) ;;
+    [a-zA-Z]:[\\/]*|\\\\*)
+      [[ "$OSTYPE" == msys* || "$OSTYPE" == cygwin* ]] ||
+        fail "Windows local paths require Git Bash" ;;
     *) fail "--no-api-checks only permits local target paths or local file:// URLs" ;;
   esac
 fi

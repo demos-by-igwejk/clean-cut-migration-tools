@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Rank reachable blobs by size without truncating paths that contain spaces.
 set -Eeuo pipefail
+source "$(dirname -- "${BASH_SOURCE[0]}")/runtime.sh"
 
 usage() {
   cat <<'USAGE'
@@ -33,7 +34,7 @@ done
 ((${#REVS[@]})) || REVS=(--all)
 
 export GIT_NO_REPLACE_OBJECTS=1
-TMP_DIR=$(mktemp -d "${TMPDIR:-/tmp}/rank-blobs.XXXXXX")
+TMP_DIR=$(migration_mktemp)
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 git --git-dir="$GIT_DIR_ARG" rev-list --objects "${REVS[@]}" >"$TMP_DIR/objects"

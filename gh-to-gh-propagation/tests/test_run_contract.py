@@ -1,4 +1,5 @@
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -7,9 +8,63 @@ from pathlib import Path
 
 
 SCRIPTS = Path(__file__).resolve().parents[1] / "scripts"
+sys.path.insert(0, str(SCRIPTS))
+from runtime import check_windows_refs
 
 
 class RunContractTests(unittest.TestCase):
+    def test_windows_ref_names_reject_filesystem_collisions(self):
+        check_windows_refs(["refs/heads/main", "refs/heads/dev/next", "refs/migration/BASE"])
+        for refs in [
+            ["refs/heads/main", "refs/heads/Main"],
+            ["refs/heads/DEV", "refs/heads/dev/next"],
+            ["refs/heads/aux"],
+            ["refs/heads/CON.txt"],
+            ["refs/heads/trailing."],
+        ]:
+            with self.subTest(refs=refs), self.assertRaises(ValueError):
+                check_windows_refs(refs)
+
+    def test_private_directory_and_absolute_path_resolution(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            private = Path(tmp) / "private run"
+            command = [sys.executable, SCRIPTS / "runtime.py"]
+            created = subprocess.run([*command, "private-dir", private], capture_output=True, text=True)
+            self.assertEqual(created.returncode, 0, created.stderr)
+            checked = subprocess.run([*command, "check-private-dir", private], capture_output=True, text=True)
+            self.assertEqual(checked.returncode, 0, checked.stderr)
+            marker = private / "keep"
+            marker.write_bytes(b"evidence")
+            refused = subprocess.run([*command, "private-dir", private], capture_output=True, text=True)
+            self.assertNotEqual(refused.returncode, 0)
+            self.assertEqual(marker.read_bytes(), b"evidence")
+            for value in ("exceptions.json", str(private / "exceptions.json"),
+                          (private / "exceptions.json").as_posix()):
+                resolved = subprocess.run([*command, "path", value, private],
+                                          capture_output=True, text=True)
+                self.assertEqual(resolved.returncode, 0, resolved.stderr)
+                self.assertEqual(resolved.stdout.strip(), (private / "exceptions.json").as_posix())
+            if os.name == "nt":
+                powershell = Path(os.environ["SystemRoot"]) / "System32/WindowsPowerShell/v1.0/powershell.exe"
+                grant = """
+$ErrorActionPreference = 'Stop'
+$path = $env:CLEAN_CUT_TEST_DIR
+$acl = Get-Acl -LiteralPath $path
+$rule = New-Object System.Security.AccessControl.FileSystemAccessRule(
+    [System.Security.Principal.SecurityIdentifier]'S-1-1-0', 'Read', 'Allow')
+$acl.AddAccessRule($rule)
+[System.IO.Directory]::SetAccessControl($path, $acl)
+"""
+                changed = subprocess.run([powershell, "-NoProfile", "-NonInteractive", "-Command", grant],
+                                         env={**os.environ, "CLEAN_CUT_TEST_DIR": str(private)},
+                                         capture_output=True, text=True)
+                self.assertEqual(changed.returncode, 0, changed.stderr)
+            else:
+                private.chmod(0o755)
+            checked = subprocess.run([*command, "check-private-dir", private],
+                                     capture_output=True, text=True)
+            self.assertNotEqual(checked.returncode, 0)
+
     def test_explicit_v2_and_existing_v1_resolve_to_the_same_mapping(self):
         branches = {"base": "release/stable", "development": "next", "source_base_ref": "refs/heads/old"}
         legacy = {"main": "release/stable", "maintenance": "next", "source_main_ref": "refs/heads/old"}
