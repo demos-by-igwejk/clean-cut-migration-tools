@@ -32,7 +32,7 @@ This is the step-by-step procedure for a clean-cut migration. Follow it by hand 
   - [A9. Read the target rules](#a9-read-the-target-rules)
   - [A10. Review the rules and integrations](#a10-review-the-rules-and-integrations)
 - [Stage B. Capture the frozen source](#stage-b-capture-the-frozen-source)
-  - [B1. Confirm the freeze and backup arrangements](#b1-confirm-the-freeze-and-backup-arrangements)
+  - [B1. Confirm the freeze or record a test-rehearsal waiver](#b1-confirm-the-freeze-or-record-a-test-rehearsal-waiver)
   - [B2. Mirror the source](#b2-mirror-the-source)
   - [B3. Inventory the source refs](#b3-inventory-the-source-refs)
   - [B4. List the Git LFS files](#b4-list-the-git-lfs-files)
@@ -209,7 +209,7 @@ BRANCH_ARGS=(--base-branch "$BASE_BRANCH" --development-branch "$DEV_BRANCH"
   --main-ref "$BASE_REF" --maint-ref "$DEV_REF")
 ```
 
-The block stops while `inputs.json` is incomplete. [`check-inputs.jq`](scripts/check-inputs.jq) prints one line for each missing or invalid field, such as `approval_reference: required`, and `git check-ref-format` then checks the branch and ref names. Correct the file and run the block again. Use real names and references: the check confirms a value's form, not that it is true.
+The block stops while `inputs.json` is incomplete. [`check-inputs.jq`](scripts/check-inputs.jq) prints one line for each missing or invalid field, such as `approval_reference: required`, and `git check-ref-format` then checks the branch and ref names. The size metric and threshold may remain blank during intake; agree them after source and selected-tree measurements, then run `check-size-acceptance.jq` before C1. Correct other missing values and run the block again. Use real names and references: the check confirms a value's form, not that it is true.
 
 The block also defines `journal`, which appends to the run's journal, and `logfile`, which names a new log file such as `logs/D3-2-20260414T140512Z.log` from the step ID, the attempt and the UTC time. The shared runtime selects LF output from native Windows jq, honors `MIGRATION_PYTHON`, resolves relative and absolute exception paths, checks Windows ref-name collisions, and verifies run-directory access. On Windows, an existing run may grant access only to the current user, SYSTEM and Administrators; on Unix it must be operator-owned with no group/other access. An operator handoff may need the owner to provision access before resuming.
 
@@ -270,6 +270,7 @@ Record the tooling revision, any uncommitted script changes and the hash of each
   git -C "$ROOT" rev-parse HEAD
   git -C "$ROOT" status --porcelain --untracked-files=all -- gh-to-gh-propagation/scripts
   for script in "$SCRIPTS"/*; do
+    [[ -f "$script" ]] || continue
     hash=$(git -C "$ROOT" hash-object "$script")
     printf '%s %s\n' "$hash" "${script##*/}"
   done
@@ -356,9 +357,9 @@ Empty output from A9 does not rule out push rules, required checks or integratio
 
 Phase: `capture`.
 
-### B1. Confirm the freeze and backup arrangements
+### B1. Confirm the freeze or record a test-rehearsal waiver
 
-Confirm with the source owner that the freeze is in effect and the backup arrangements are verified, and journal both.
+For production, archival, and rehearsals that do not use an explicitly designated test repository, confirm with the source owner that the freeze is in effect and journal the confirmation. For a rehearsal on a test repository, the accountable owner may waive the freeze; record `status: waived-test-rehearsal`, the owner, reason, and known window/control gaps in `state.json.acceptance.source_freeze`, and journal a `decision`. Do not describe a waiver as an active or verified freeze. A waiver does not authorize source writes, cutover, or archival. With or without a waiver, capture and compare source refs at B2 and require D1/D3 drift checks to pass; any mismatch blocks publication. A durable, off-host source backup is strongly recommended for a non-archival migration, but its absence does not block the baseline migration. Record its status and any known gaps at B6. If `archive_source_after_acceptance` is `true`, a verified full backup remains mandatory before archival.
 
 ### B2. Mirror the source
 
@@ -400,18 +401,23 @@ git --git-dir="$BACKUP" lfs ls-files --all --size > "$RUN_DIR/reports/source-lfs
 
 ### B5. Fetch the LFS payloads (only if B4 lists files)
 
-Confirm the approved source LFS endpoint, account for `.lfsconfig` and Git config overrides, set `SOURCE_LFS_URL` to that reviewed, credential-free endpoint, and fetch the payloads:
+Confirm the approved source LFS endpoint, account for `.lfsconfig` and Git config overrides, and set `SOURCE_LFS_URL` to that reviewed, credential-free endpoint. Fetch payloads into the construction mirror so the selected baseline can be published and verified. Fetch them into the backup mirror as well when retaining a full source backup; that backup copy is recommended for a non-archival migration and mandatory if the source will be archived.
 
 ```bash
-git --git-dir="$BACKUP" -c lfs.url="$SOURCE_LFS_URL" -c remote.origin.lfsurl="$SOURCE_LFS_URL" \
-  lfs fetch --all origin
+# Required when B4 lists LFS files; this makes source payloads available to the
+# construction mirror for the selected baseline.
 git --git-dir="$CONSTRUCTION" -c lfs.url="$SOURCE_LFS_URL" -c remote.origin.lfsurl="$SOURCE_LFS_URL" \
+  lfs fetch --all origin
+# Optional for a non-archival migration; required if the source will be archived.
+git --git-dir="$BACKUP" -c lfs.url="$SOURCE_LFS_URL" -c remote.origin.lfsurl="$SOURCE_LFS_URL" \
   lfs fetch --all origin
 ```
 
+The construction-mirror fetch is required when B4 lists LFS files so target payloads can be published and verified. The backup-mirror fetch is recommended for a non-archival migration and required if the source will be archived.
+
 ### B6. Record the backup
 
-Store the backup, with the LFS payloads when B5 ran, in the approved immutable or retention-locked storage (technical guide §6.1) and check that it is readable there. Journal the successful backup, the recovery check and the backup's location. A local mirror is neither an immutable off-host backup nor a backup of GitHub metadata.
+For a non-archival migration, strongly recommend storing the backup, with its LFS payloads when available, in approved immutable or retention-locked storage (technical guide §6.1) and verifying that it is readable there. If the owner declines or the evidence is unavailable, record `status: recommended-not-provided`, the accountable owner, the reason, the known Git/LFS/metadata gaps and the evidence reference in `state.json.acceptance.backup`; journal a `decision` referencing that checkpoint. Do not record a backup pass or treat the local mirror as durable or complete. This recommendation does not block the baseline migration while the source remains unarchived. If archival is in scope, stop until the full Git and required LFS backup is stored in approved retained storage and its recovery is verified.
 
 ### B7. Measure the archive
 
@@ -465,6 +471,9 @@ bash "$SCRIPTS/rank-blobs.sh" --git-dir "$CONSTRUCTION" --limit 50 -- \
 for tree in "$MERGE_BASE^{tree}" "$MAIN_TREE" "$MAINT_TREE"; do
   git --git-dir="$CONSTRUCTION" ls-tree -r --long "$tree"
 done > "$RUN_DIR/reports/selected-trees-$ATTEMPT.txt"
+git --git-dir="$CONSTRUCTION" rev-list --objects --disk-usage --no-walk \
+ "$MAIN_SOURCE" "$MAINT_SOURCE" "$MERGE_BASE" \
+ > "$RUN_DIR/reports/selected-object-size-$ATTEMPT.txt"
 for tree in "$MAIN_TREE" "$MAINT_TREE"; do
   for path in .lfsconfig .gitmodules; do
     if git --git-dir="$CONSTRUCTION" cat-file -e "$tree:$path" 2>/dev/null; then
@@ -478,7 +487,7 @@ git --git-dir="$CONSTRUCTION" grep -n -F -e "$SOURCE_REPO" "$MAIN_TREE" "$MAINT_
 
 ### B11. Decide on large files and archive references
 
-For each large file and each archive reference, the owners decide whether to change it in an approved cleaned tree or keep it. Journal each decision. The [technical guide](README.md) explains what to look for in §6.4 and the size limits in §6.2.
+For future clean-cut migrations, recommend Git LFS for retained non-text assets by default while keeping text files in Git; flag unusually large text files in the post-migration note. For this run, the owners decide whether to change each large file and archive reference in an approved cleaned tree or keep it. Journal each decision. The [technical guide](README.md) explains what to look for in §6.4 and the size limits in §6.2.
 
 ## Stage C. Construct the approved baseline
 
@@ -486,7 +495,13 @@ Phase: `construction`.
 
 ### C1. Gate: construction
 
-The owners approve the two frozen commit IDs, the selected trees, the ancestry and merge base, the measured size, any content overrides, the commit identity and the signing choice. Journal the approval.
+After B7 and B10, set `size_acceptance.metric` and `size_acceptance.threshold` using the source-size and selected-object-size reports, then run:
+
+```bash
+jq -er -f "$SCRIPTS/check-size-acceptance.jq" "$INPUTS" >/dev/null
+```
+
+The owners approve the two frozen commit IDs, the selected trees, the ancestry and merge base, the measured size and agreed threshold, any content overrides, the commit identity and the signing choice. Journal the approval. If size acceptance is incomplete, stop before C1 and complete it with the owner.
 
 ### C2. Build the baseline
 
@@ -543,6 +558,8 @@ Phase: `publication`.
 
 ### D1. Run the publication dry run
 
+If the approved baseline contains files under `.github/workflows/`, check the credential **Git will use for the target push** before uploading LFS. When Git uses the target host's `gh` OAuth login over HTTPS, confirm the active account and `workflow` scope with `gh auth status --hostname "$TARGET_HOST"` in the operator's terminal. If the scope is missing, the operator can authorize `gh auth refresh --hostname "$TARGET_HOST" --scopes workflow` there and recheck. For other Git credentials, confirm workflow-write access for that credential instead. Record the finding, not the credential output. Disabled Actions and a passing dry run do not grant workflow-write access. If D3 already failed, inspect the target refs before following the [recovery table](#recovery-by-observed-state); a credential refresh is not retry approval.
+
 Build the publication arguments once and reuse them. The dry run changes nothing:
 
 ```bash
@@ -558,7 +575,7 @@ If the dry run stops on active rules or a root `.lfsconfig`, complete the owner 
 
 ### D2. Gate: publication
 
-Journal the passing dry run and the approval, tied to the exact manifest, target ID, refs and commit IDs, Actions state and LFS plan.
+Review the confirmed freeze or permitted B1 test-rehearsal waiver, and verify D1's source-drift check passed. A B1 waiver is not valid for production, archival, cutover or source writes. Journal the passing dry run and the approval, tied to the exact manifest, target ID, refs and commit IDs, Actions state and LFS plan.
 
 ### D3. Publish
 
@@ -668,7 +685,7 @@ Before routing developers or integrations to the target, journal the owners' go 
 
 ### E10. Gate: archival (only if in scope)
 
-Get the separate final archival approval, naming the source host and repository and the accepted target, and journal it. Then recheck the source identity and drift.
+Verify the full source and required LFS backup is stored in approved retained storage and that its recovery has been checked. B6's non-archival recommendation cannot be used to waive this requirement. Get the separate final archival approval, naming the source host and repository and the accepted target, and journal it. Then recheck the source identity and drift.
 
 ### E11. Archive the source (only if E10 approved it)
 
@@ -775,7 +792,7 @@ bash "$SCRIPTS/validate-config-parity.sh" "${CONFIG_ARGS[@]}" --exceptions "$EXC
 
 The report is a comparison, not a copy of the configuration: it covers only the items in technical guide §9, names a target-only environment without its details, and leaves out rulesets, webhooks and apps. The configuration owner records any configuration the target gained after cutover, such as environments, rulesets, variables, webhooks and apps, in the integration change list, without secret values.
 
-Store the mirror, with its LFS objects, alongside the B6 backup and check that it is readable there. In a new shell or attempt, set `ROLLBACK_MIRROR` to this mirror's path before X7.
+Store the target mirror with its LFS objects in a location recoverable for rollback and check that it is readable. This X4 preservation is mandatory because the target may contain post-cutover work; it is separate from the advisory B6 source-backup recommendation. In a new shell or attempt, set `ROLLBACK_MIRROR` to this mirror's path before X7.
 
 ### X5. Unarchive the source (only after archival)
 
@@ -860,7 +877,7 @@ Then, in a new attempt and under the X9 approval, recreate the target with the A
 
 ### X11. Record the rollback and continue
 
-Record the rollback artifact set under `rollback` in `state.json`: the B6 backup, the B3 and X4 ref lists, the manifest, the X4 mirror, LFS list and parity report, the X7 list and commit map, the X8 unmapped list with its dispositions, the approvals, the integration change list and the logs of the rollback commands. Keep both repositories until the owners approve the reconciliation. Then continue:
+Record the rollback artifact set under `rollback` in `state.json`: the B2 local source mirror and any B6 retained backup, the B3 and X4 ref lists, the manifest, the X4 mirror and its LFS objects, the LFS list and parity report, the X7 list and commit map, the X8 unmapped list with its dispositions, the approvals, the integration change list and the logs of the rollback commands. Keep both repositories until the owners approve the reconciliation. Then continue:
 
 | Situation | Next step |
 |---|---|
@@ -944,14 +961,14 @@ Paths are relative to the run directory, and `<attempt>` is the `ATTEMPT` number
 | `target-identity.json` | A4, again after A6 | The same fields for the target. | A5, A7 (`TARGET_URL`) |
 | `target-actions-before.json` | A8 | The target's Actions permissions before A8 disabled them. | E7 |
 | `reports/target-rules-<attempt>.txt` | A9 | The active rules for both branch names. | A10 |
-| `source-archive-backup.git/` | B2 | The archive backup mirror, never modified. | B3 to B7, durable backup |
+| `source-archive-backup.git/` | B2 | The local source mirror, never modified; it is not by itself a durable off-host backup. | B3 to B7; optional retained backup |
 | `source-construction.git/` | B2 | The construction mirror, where `build` adds `refs/migration/*`. | B8 to D3 |
 | `source-original-commit-oids.txt` | B2 | Every source commit ID, taken from the backup. | D4 (`--source-commits`) |
 | `reports/source-refs-<attempt>.txt`, `reports/source-pull-refs-<attempt>.txt`, `reports/source-backup-refs-<attempt>.txt` | B3 | The source's refs and pull-request refs, and the backup's refs. | Owner review (technical guide §5) |
 | `reports/source-lfs-files-<attempt>.txt` | B4 | LFS files across the archive's history. | B5 |
 | `reports/source-size-<attempt>.txt`, `reports/source-blobs-<attempt>.txt` | B7 | The archive's size and largest blobs. | B11, E8 |
 | `reports/inspect-<attempt>.txt` | B8 | The `KEY=VALUE` tip inspection (technical guide §6.3). | B9, C1 |
-| `reports/selected-blobs-<attempt>.txt`, `reports/selected-trees-<attempt>.txt` | B10 | The largest blobs and full listings of the selected trees. | B11, C1 |
+| `reports/selected-blobs-<attempt>.txt`, `reports/selected-trees-<attempt>.txt`, `reports/selected-object-size-<attempt>.txt` | B10 | The largest blobs, full listings of the selected trees, and their reachable Git object bytes without old commit ancestry. | B11, C1 |
 | `lean-baseline-manifest.json` | C2 | The baseline manifest. | C3, D1 to D4 |
 | `target-verification-<attempt>.git/` | D4 | A fresh mirror of the published target. | D4 |
 | `reports/verify-<attempt>.json` | D4 | The verification report (technical guide §10.1). | E9 |
@@ -985,7 +1002,7 @@ Start from the [template](../.github/skills/clean-cut-migration/templates/inputs
 | `commit_identity.name`, `commit_identity.email` | Author and committer of the baseline commits. They must satisfy the target's commit-metadata rules. | C2 |
 | `signing.required`, `signing.key_reference` | `true` when the target requires signed commits. Leave the key reference blank to sign with the configured key, or give a GPG key ID or SSH key path; never private-key contents. | A10, C2 |
 | `max_push_bytes` | Largest estimated pack to push, default `2000000000`, which is below GitHub's 2 GB push limit. Never raise it to get past a platform limit. | D1, D3 |
-| `size_acceptance.metric`, `size_acceptance.threshold` | How the size reduction is measured and the result it must reach. Use the [size metric and threshold guide](README.md#choose-the-size-metric-and-threshold) to compare source and target with the same fresh-mirror Git pack metric, keep LFS separate, and agree both before construction. | E8 (technical guide §15) |
+| `size_acceptance.metric`, `size_acceptance.threshold` | How the size reduction is measured and the result it must reach. They may remain blank through S4; use the [size metric and threshold guide](README.md#choose-the-size-metric-and-threshold), fill both after B7/B10 measurements, and run `check-size-acceptance.jq` before C1. | C1, E8 (technical guide §15) |
 | `exceptions_file` | Configuration evidence file, default `config-exceptions.json`. A relative path resolves against the run directory. | S4, E4, E5 |
 | `archive_source_after_acceptance` | `true` when archiving the source is in scope. Default `false`. | E9, E10 |
 | `rehearsal_evidence_reference` | The accepted rehearsal's run ID or report. Required for `production`. | S4, every production gate |
@@ -1002,7 +1019,7 @@ S2 writes `schema`, `run_id`, `phase` and `status`; add the other keys as the ru
 | `tooling` | The tooling commit and the latest `reports/tooling-<attempt>.txt` from A3. |
 | `repositories` | Host, `OWNER/REPO`, numeric ID and canonical clone URL of the source and the target. |
 | `owners` | The freeze, backup, rollback and configuration owners. |
-| `acceptance` | The size metric and threshold, backup destination, and named CI, build and deployment checks. |
+| `acceptance` | The size metric and threshold, `source_freeze` status/owner/reason/evidence, backup status/destination/owner/scope/reason/evidence, and named CI, build and deployment checks. Use `acceptance.source_freeze.status` values `confirmed` or `waived-test-rehearsal`. Use `acceptance.backup.status` values `verified`, `recommended-not-provided` or `not-applicable`; never describe a waiver or omitted backup as passed. |
 | `approvals` | One entry per approval: gate, approver, exact scope (resource, manifest or action), reference and UTC time. |
 | `blockers` | Each blocker's step, cause, owner, chosen resolution and status: `open` or `resolved`. |
 | `evidence` | Report paths and exit codes, with static parity kept apart from live acceptance evidence. |
@@ -1041,7 +1058,21 @@ This is the checkpoint of a rehearsal run after D4, in which a second session re
   "acceptance": {
     "size_metric": "rev-list --disk-usage",
     "size_threshold": "<= 500 MiB",
-    "backup_destination": "backup-vault/legacy-app/20260414",
+    "source_freeze": {
+      "status": "confirmed",
+      "owner": "@source-owner",
+      "window": "2026-04-14T10:00:00Z/2026-04-14T18:00:00Z",
+      "reason": null,
+      "evidence": "reports/freeze-1.txt"
+    },
+    "backup": {
+      "status": "recommended-not-provided",
+      "destination": null,
+      "owner": "@backup-owner",
+      "scope": "off-host source Git and LFS backup",
+      "reason": "Source remains unarchived; owner declined the recommendation.",
+      "evidence": "journal.jsonl B6 decision"
+    },
     "checks": ["CI build-and-test on both branches", "Staging deployment from the base branch"]
   },
   "approvals": [

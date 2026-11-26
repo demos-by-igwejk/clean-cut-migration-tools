@@ -229,6 +229,17 @@ class RankBlobsTests(GitTestCase):
         self.assertEqual([(r[0], r[2]) for r in rows],
                          [("300", "dir with space/a b.txt"), ("200", " lead.txt")])
 
+    def test_selected_object_size_excludes_old_commit_ancestry(self):
+        src = source_repo(self.tmp)
+        main = src.rev("refs/heads/main")
+        development = src.rev("refs/heads/26A")
+        merge_base = src.git("merge-base", main, development)
+        whole_history = int(src.git("rev-list", "--objects", "--all", "--disk-usage"))
+        selected_trees = int(src.git("rev-list", "--objects", "--disk-usage", "--no-walk",
+                                     main, development, merge_base))
+        self.assertGreater(selected_trees, 0)
+        self.assertLess(selected_trees, whole_history)
+
 
 class BuildBaselineTests(GitTestCase):
     @unittest.skipUnless(os.name == "nt", "Windows filesystem constraint")

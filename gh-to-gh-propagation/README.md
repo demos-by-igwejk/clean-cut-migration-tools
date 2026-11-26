@@ -186,14 +186,14 @@ The same publication, configuration, rollback and owner-approval gates apply on 
 
 ### Publication blockers: check before construction
 
-Start this checklist at intake and keep it open until publication. Record each result, its owner and its evidence in the [run journal](OPERATOR-PLAYBOOK.md#rules-for-every-step). For a repository that does not exist yet, review the intended organization and enterprise policy before it is created, and mark target-only checks pending until it exists. An unknown, denied or inconclusive result blocks the phase that depends on it.
+Start this checklist at intake and keep it open until publication. Record each result, its owner and its evidence in the [run journal](OPERATOR-PLAYBOOK.md#rules-for-every-step). For a repository that does not exist yet, review the intended organization and enterprise policy before it is created, and mark target-only checks pending until it exists. An unknown, denied or inconclusive result blocks a required check; the source-backup recommendation is advisory only while the source remains unarchived.
 
 | Earliest check | Required evidence |
 |---|---|
 | Intake: tooling, access and host | The operator checks Bash, Git, `gh`, `jq`, Python, LFS and signing tools where needed, host and API versions, and the canonical source identity. The target owner confirms the destination, access and the right to create the initial branches. |
 | Before creation: destination policies and integrations | Organization and enterprise owners identify branch and push rulesets, creation restrictions, signature, metadata and file policies, Actions policies, and installed apps and webhooks, including integrations triggered by creation itself. |
 | After preparation, before build: the actual target | The API identity and visibility match the approved target, it is active, `git ls-remote` succeeds with no output, and Actions are disabled and verified under approval. The rules for both branch names are read in [playbook step A9](OPERATOR-PLAYBOOK.md#a9-read-the-target-rules) and reviewed with the owner. |
-| Before freeze and build: recovery, content and LFS | The source owner confirms the window, a full backup including LFS, a readable recovery location and, for production, a representative hosted rehearsal. Review retained trees, Git file and pack limits, the LFS endpoint and quota, submodules and archive dependencies. |
+| Before freeze and build: source, content and LFS | Production, archival, and non-test rehearsals require a source-owner-confirmed freeze window. A rehearsal on an explicitly designated test repository may record an owner-approved freeze waiver; B2 ref capture and D1/D3 drift checks remain mandatory, and any mismatch blocks publication. A durable full Git/LFS backup is strongly recommended and any omission is recorded, but is not a gate while the source remains unarchived. Archival still requires a verified retained backup. Review retained trees, Git file and pack limits, the LFS endpoint and quota, submodules and archive dependencies; payloads referenced by the target trees must still be available for publication and verification. |
 | Immediately before publication: manifest and drift | A successful publisher dry run against the exact manifest and destination: approved refs and OIDs, a still-frozen source, a still-empty target, Actions and rules, pack size, files and the LFS plan (§6.6). |
 
 If a check is blocked:
@@ -201,7 +201,9 @@ If a check is blocked:
 - **Tooling, access and host:** fix the tooling or host credentials with the owner. GitHub also answers 404 when access is missing, so a failed lookup leaves existence unknown; create no replacement repository on the strength of it.
 - **Destination policies and integrations:** choose a compliant initial publication path or a separately approved eligible target, and defer if neither is available. Administrators make the policy decisions.
 - **Actual target:** never reset a populated target. For required signatures, arrange a trusted signing identity and sign the synthetic commits. For restricted pushes, have the owner confirm the permitted actor or process.
-- **Recovery, content and LFS:** secure the backup and capacity, or have a cleaned tree approved separately and then remeasure and rebuild. Keep `--max-push-bytes` within the host's push limit.
+- **Backup recommendation:** record an unavailable or declined durable source backup as non-compliance in the checkpoint and journal; it does not block a non-archival baseline migration. Obtain and verify the full backup before archival.
+- **Test-rehearsal freeze waiver:** record an owner-approved waiver as non-compliance, not as a verified freeze. Keep the B2 source-ref snapshot and D1/D3 drift checks; stop on any mismatch. Do not use this waiver for production, archival, cutover, or source writes.
+- **Content and target LFS:** resolve missing target content or unavailable LFS payloads before publication, or have a cleaned tree approved separately and then remeasure and rebuild. Keep `--max-push-bytes` within the host's push limit.
 - **Manifest and drift:** stop and reconcile. Any change to the target or manifest needs a new dry run and a new publication approval. Keep the failed attempt's evidence.
 
 Review the rule parameters and inherited policy with the responsible administrator, including any push rules, required checks or integrations that the branch rules query does not show. Journal the chosen resolution, its approval and evidence, repeat the check, then continue. The §6.6 gates run again before publication even when every early check passed.
@@ -250,8 +252,8 @@ Source and target can be on different hosts, for example two GitHub Enterprise C
 [Playbook step B2](OPERATOR-PLAYBOOK.md#b2-mirror-the-source) clones two mirrors from the source: an archive backup that is never modified, and a separate construction mirror where `build` writes its commits and refs. Both are checked with `git fsck --full`, and their refs are compared to confirm they start identical.
 
 - The backup never receives construction refs, so the commit list taken from it (`source-original-commit-oids.txt`) holds only source commits. §10 passes it to `verify-lean-repo.sh --source-commits`.
-- When the source uses LFS, fetch the payloads into both mirrors from the reviewed source endpoint, or copy the backup's LFS object cache into the construction mirror and verify its integrity before use.
-- Check that the backup is readable, store it in approved immutable or retention-locked storage, and keep it out of construction work.
+- When the source uses LFS, fetch payloads into the construction mirror from the reviewed source endpoint so selected baseline content can be published and verified. Fetch them into the backup mirror as well when retaining a full source backup; that copy is recommended for a non-archival migration and mandatory if the source will be archived.
+- Strongly recommend storing the source backup, including its LFS payloads when available, in approved immutable or retention-locked storage and checking that it is readable. If it is declined or unavailable while the source remains unarchived, record the owner, reason, scope and evidence gap in `state.json.acceptance.backup` and the journal; do not mark it passed or treat the local mirror as durable. A full retained backup with verified recovery remains mandatory before source archival.
 - Never prune or rewrite either mirror.
 
 A mirror clone covers advertised Git refs only. It does not back up GitHub settings, issues, pull requests, hidden platform refs, Actions secrets, packages or external systems. [`git bundle --all`](https://git-scm.com/docs/git-bundle) can serve as an extra portable Git backup, but a bundle holds only the Git objects reachable from its refs, without LFS payloads or GitHub metadata.
@@ -306,6 +308,8 @@ Record the output and have the owners approve `MAIN_SOURCE`, `MAINT_SOURCE` and 
 ### 6.4 Decide the minimum new graph
 
 Document the selected base commit and tree and both baseline tree IDs. Playbook step B10 ranks the blobs in the three selected trees and lists their contents so that the owners can review required content and large files.
+
+For future clean-cut migrations, recommend Git LFS for retained non-text assets by default, while keeping text files in Git. Identify unusually large text files in the post-migration note. This is a recommendation, not automatic authorization to rewrite content: owners approve any cleaned trees and the exact overrides.
 
 The new graph holds only the selected baseline trees, the minimum commits that the tip relation needs, and the objects those trees reference. Intermediate historical commits stay behind. If a selected tree contains a disallowed large object, first create an approved cleaned tree by removing or replacing that content in a controlled working tree, and have the product owners verify the new state. Filtering a current tree changes its contents, so record and approve it as a content change.
 
@@ -363,6 +367,8 @@ A new root commit does not remove large blobs that are present in the approved c
 ### 6.6 Pre-publication gates
 
 Before cutover, a new empty target is the recovery boundary if publication must restart; keep the evidence before deleting or recreating a rehearsal target (§14). Clear these gates before publishing and record the evidence. `publish-baseline.sh` enforces the gates marked *(script)* in its preflight. The preflight is a dry run, so it cannot show whether the server will accept the push.
+
+Publishing files under `.github/workflows/` needs workflow-write access even when Actions is disabled. A Git push using the `gh` OAuth credential over HTTPS needs the target host's `workflow` scope, not `admin:org`. Check it before the LFS upload as described in [D1](OPERATOR-PLAYBOOK.md#d1-run-the-publication-dry-run); a successful `ls-remote` checks read access only.
 
 | Gate | Why it matters |
 |---|---|
@@ -852,7 +858,7 @@ Push rulesets block pushes to a private or internal repository and its whole for
 
 **After source archival**, an authorized owner unarchives the source if policy allows, restores integrations and branch controls, and reconciles post-cutover changes. Target commit IDs differ from source IDs because the baseline was rewritten, so port changes with reviewed patches or cherry-picks and record the mapping. Keep both repositories until reconciliation and final approval are complete.
 
-The rollback artifact set holds the verified source mirror and LFS backup, source and target ref inventories, the baseline manifest, a target mirror, the configuration inventory and parity report, approvals, the integration change list and tested rollback commands. Secrets stay in the approved secret manager, and the rollback record contains no secret values.
+The rollback artifact set retains the B2 local source mirror and any source LFS backup that was created, source and target ref inventories, the baseline manifest, a target mirror, the configuration inventory and parity report, approvals, the integration change list and tested rollback commands. X4's target mirror and LFS objects must be preserved and readable before rollback changes because they may contain post-cutover work. If the optional B6 source backup was not retained, record that gap; this does not waive target preservation. Secrets stay in the approved secret manager, and the rollback record contains no secret values.
 
 Playbook steps [X1 to X11](OPERATOR-PLAYBOOK.md#roll-back-a-migration) carry out each case and build the artifact set.
 
@@ -868,20 +874,20 @@ The rehearsal passes when both source branches contain their ported changes and 
 
 Agree the size metric and threshold after source inventory and selected-tree review, but before baseline construction. A target-size gate must measure the retained baseline, not just repeat GitHub's source `size` metadata or count repository files.
 
-For the primary comparison, use **Git pack bytes from fresh full mirrors**, recorded by `git count-objects -vH` as `size-pack`. Measure source and target the same way with the same Git version; this includes the Git objects reachable in each mirror and excludes Git LFS payloads. `git rev-list --objects --all --disk-usage` and `rank-blobs.sh` help explain which reachable objects contribute, but the logical object-byte total is not the same metric as compressed pack size. After publication, measure a fresh target mirror, not only the construction repository.
+For the primary comparison, use **unique reachable Git object bytes**, measured by `git rev-list --objects --all --disk-usage` on a full mirror. This metric is available for the source before construction and for the published target from a fresh mirror; it excludes Git LFS payloads. Before construction, B10 measures the selected source commits with `git rev-list --objects --disk-usage --no-walk <base-tip> <development-tip> <merge-base>`, which walks those snapshots without retaining their old commit ancestry. Compare those measured bytes against the whole-source result from B7, and use the fresh target result at E8 as the final check. `rank-blobs.sh` and `git ls-tree -r --long` explain which retained files contribute. If clone/storage performance is also a requirement, record `git count-objects -vH` `size-pack` as a separate operational metric; packed bytes are not identical to the logical object-byte total.
 
-Record LFS separately. Compare the unique LFS payloads required by the approved target trees with the source inventory, verify every referenced payload is fetchable from the target, and apply the destination's storage/quota policy. Do not count Git LFS payload bytes as Git pack bytes. If checkout size or build storage is operationally important, set a separate checkout/workspace limit using a clean clone and include the approved LFS downloads; do not combine it with `size-pack`.
+Record LFS separately. Compare the unique LFS payloads required by the approved target trees with the source inventory, verify every referenced payload is fetchable from the target, and apply the destination's storage/quota policy. Do not count Git LFS payload bytes as Git object bytes. If checkout size or build storage is operationally important, set a separate checkout/workspace limit using a clean clone and include the approved LFS downloads; do not combine it with the Git-object metric.
 
 Choose the threshold from the inspected content and a real operating constraint:
 
 1. Measure the complete source mirror and inspect the two approved source trees, their common base, largest blobs, and LFS payloads (B7–B10). Identify the exact content the lean repository must retain for builds and releases.
-2. Select either an absolute maximum in bytes or an explicit percentage of the source's measured `size-pack`. For an absolute limit, include only owner-approved growth headroom and the capacity available to clones and runners. For a percentage, compare source and target using that same `size-pack` metric; do not use GitHub's rounded `size` field as the denominator.
+2. Select either an absolute maximum in bytes or an explicit percentage of the source's measured unique reachable object bytes. For an absolute limit, include only owner-approved growth headroom and the capacity available to clones and runners. For a percentage, compare source and target using that same object-byte metric; do not use GitHub's rounded `size` field as the denominator.
 3. Keep the publisher's hard push-pack check separate: `max_push_bytes` defaults to 2,000,000,000 bytes and must not be raised above the host limit. A passing push limit does not prove a size-reduction goal. GitHub also rejects individual Git blobs above 100 MiB and warns above 50 MiB; review those independently and handle LFS outside the Git-pack threshold.
 4. Approve both the metric and its numeric or percentage threshold before C2. At D1, compare the pack estimate and retained-object inventory with that approval. At E8, measure the fresh target mirror and judge the exact agreed metric. If it misses, stop: do not delete data or change the threshold after seeing the result without the responsible owner's documented approval and a new construction/publication review.
 
-There is no universal safe percentage. For example, “target `size-pack` ≤ 20% of source `size-pack`” is meaningful only if the owner agrees that the selected trees preserve the necessary product content and the resulting absolute target size fits storage and push constraints. If the measured selected trees exceed the proposed limit, revise the content with an approved tree override or approve a justified new threshold before construction; never silently relax it. GitHub's repository `size` metadata is in KiB and is only an intake estimate, not the acceptance measurement.
+There is no universal safe percentage. For example, “target unique reachable object bytes ≤ 20% of source unique reachable object bytes” is meaningful only if the owner agrees that the selected trees preserve the necessary product content and the resulting absolute target size fits storage and push constraints. If the measured selected trees exceed the proposed limit, revise the content with an approved tree override or approve a justified new threshold before construction; never silently relax it. GitHub's repository `size` metadata is in KiB and is only an intake estimate, not the acceptance measurement.
 
-Archive the source only when every applicable item is checked and its evidence attached:
+Archive the source only when every applicable item is checked and its evidence attached. The advisory backup treatment for an unarchived source does not apply to archival:
 
 - [ ] The full source mirror and every LFS object needed for archival recovery are backed up, stored separately and verified readable. Limits on backing up GitHub metadata and configuration are documented.
 - [ ] Owners approved both source refs and their target names, the exact baseline commit and tree IDs, the single common-base decision, the target content and the consequences of rewritten history.

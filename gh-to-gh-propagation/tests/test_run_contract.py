@@ -89,7 +89,7 @@ $acl.AddAccessRule($rule)
         result = check(inputs)
         self.assertEqual(result.returncode, 1)
         self.assertIn("approval_reference: required", result.stderr)
-        self.assertEqual(len(result.stderr.splitlines()), 12)
+        self.assertEqual(len(result.stderr.splitlines()), 10)
         inputs.update(source={"host": "github.com", "repository": "octo/old"},
                       operator="Migration Operator", approval_reference="CHG-1234",
                       commit_identity={"name": "Migration Bot", "email": "bot@example.com"},
@@ -101,9 +101,27 @@ $acl.AddAccessRule($rule)
         for data in [inputs, legacy, {**inputs, "mode": "production", "rehearsal_evidence_reference": "run-1"}]:
             result = check(data)
             self.assertEqual((result.returncode, result.stdout.strip()), (0, "inputs complete"), result.stderr)
+        deferred_size = {**inputs, "size_acceptance": {"metric": "", "threshold": ""}}
+        result = check(deferred_size)
+        self.assertEqual((result.returncode, result.stdout.strip()), (0, "inputs complete"), result.stderr)
+        size_check = subprocess.run(
+            ["jq", "-er", "-f", SCRIPTS / "check-size-acceptance.jq"],
+            input=json.dumps(deferred_size), text=True, capture_output=True)
+        self.assertEqual(size_check.returncode, 1)
+        self.assertIn("size_acceptance.metric: required before construction", size_check.stderr)
+        approved_size = {**deferred_size,
+                         "size_acceptance": {"metric": "unique reachable Git object bytes",
+                                             "threshold": 500000000}}
+        size_check = subprocess.run(
+            ["jq", "-er", "-f", SCRIPTS / "check-size-acceptance.jq"],
+            input=json.dumps(approved_size), text=True, capture_output=True)
+        self.assertEqual((size_check.returncode, size_check.stdout.strip()),
+                         (0, "size acceptance complete"), size_check.stderr)
         invalid = [
             ({**inputs, "mode": "production"}, "rehearsal_evidence_reference: required"),
             ({**inputs, "max_push_bytes": "2000000000"}, "max_push_bytes: expected a positive whole number"),
+            ({**inputs, "size_acceptance": {"metric": "pack bytes", "threshold": -1}},
+             "size_acceptance.threshold: expected a positive whole number of bytes"),
             ({**inputs, "target": {**inputs["target"], "visibility": "secret"}}, "target.visibility: expected one of"),
             ({**inputs, "target": {**inputs["target"], "host": "https://example.ghe.com"}}, "target.host: expected a host"),
             ({**inputs, "target": {**inputs["target"], "host": "GitHub.com", "repository": "Octo/Old"}},

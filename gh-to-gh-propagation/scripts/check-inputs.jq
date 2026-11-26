@@ -61,8 +61,12 @@ if type != "object" then "inputs: expected a JSON object\n" | halt_error(1) else
      then "signing.key_reference: set signing.required to true or leave this blank" else empty end),
     check("max_push_bytes"; if type == "number" and . > 0 and . == floor then empty
       else "expected a positive whole number of bytes" end),
-    check("size_acceptance.metric"; text),
-    check("size_acceptance.threshold"; if type == "number" then empty else text end),
+    check("size_acceptance.metric"; optional_text),
+    check("size_acceptance.threshold";
+      if . == null or . == "" then empty
+      elif type == "number" and . > 0 and . == floor then empty
+      elif type == "string" then text
+      else "expected a positive whole number of bytes or a non-empty criterion" end),
     check("exceptions_file"; text),
     check("archive_source_after_acceptance"; boolean),
     check("rehearsal_evidence_reference"; if $root.mode == "production" then text else optional_text end)
