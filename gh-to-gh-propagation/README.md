@@ -150,6 +150,24 @@ If developers need an older commit sequence in the active repository, run a meas
 - A disposable target repository and a test workspace separate from production. Create targets without a README, license or `.gitignore`, and confirm they are empty before the first push (§6.6).
 - GitHub.com, GHE.com and GitHub Enterprise Server (GHES) release on different schedules and can expose different API versions and features. GHE.com has no public repositories and no GitHub Marketplace ([GHE.com feature overview](https://docs.github.com/en/enterprise-cloud@latest/admin/data-residency/feature-overview-for-github-enterprise-cloud-with-data-residency)). Validate every REST endpoint, API version, policy and plan-gated feature against both hosts.
 
+### GitHub CLI and Git authorization
+
+At intake, identify the account and credential type for `gh` on each host and the separate credential Git will use to push. Request the access needed for the planned operations before construction, rather than discovering a missing permission during publication. Never collect tokens or secret values in chat, input files, logs or issue comments.
+
+| OAuth or classic-token scope | Purpose |
+|---|---|
+| `repo` | Read private source repositories and perform authorized target repository operations. It grants broad repository access; the account also needs the appropriate repository role. |
+| `read:org` | Read organization and team membership where needed. It is part of `gh`'s standard minimum for browser and classic-token login. |
+| `gist` | Part of `gh`'s standard minimum for browser and classic-token login; the migration itself does not use gists. |
+| `workflow` | Add or update files under `.github/workflows/` with an OAuth or classic token. Request it on the target credential **upfront** when Git will use that credential and workflows are retained or their presence is not yet known. Source-only reads do not need it. |
+| `delete_repo` | Needed for token-based repository deletion only if the owners separately approve the optional delete-and-recreate rollback at X9/X10; do not request it for a normal migration. |
+
+The standard `gh` browser login requests `repo`, `read:org` and `gist`; a classic token supplied to `gh auth login --with-token` needs those scopes too. For a new target-host browser login that needs workflow-write access, the operator can run `gh auth login --hostname "$TARGET_HOST" --web --scopes workflow`. For an existing stored OAuth login, after authorizing the change, use `gh auth refresh --hostname "$TARGET_HOST" --scopes workflow`. A source-only host can use `gh auth login --hostname "$SOURCE_HOST" --web`; when both repositories use the same host and account, one appropriately scoped login serves both. See the [`gh` login](https://cli.github.com/manual/gh_auth_login), [`gh` refresh](https://cli.github.com/manual/gh_auth_refresh) and [OAuth scope](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/scopes-for-oauth-apps) references.
+
+Check the active account and granted scopes with `gh auth status --hostname HOST` in the operator's terminal, without recording its output. If a scope is not visible, have the credential owner verify the applicable permissions; an unknown required permission is not a pass. Environment-provided tokens take precedence over stored logins, and `gh auth refresh` cannot change such a token: arrange a correctly permitted credential through the approved channel instead. For fine-grained tokens or GitHub Apps, OAuth scope names do not apply; select the appropriate repository permissions for each endpoint, including source contents read, target contents write and, when needed, target workflows write, plus the required repository administration, Actions, variable, secret-metadata and environment permissions.
+
+Git may use an SSH key or a credential helper unrelated to the active `gh` login. Check the actual push credential's access to the target and its ability to publish workflow files; a `workflow` scope on some other token proves neither. Scopes also do not grant repository roles, organization approval or SSO authorization. Do not request broad `admin:org` access as a blanket prerequisite: use owner-provided evidence for organization policy checks where appropriate. Recheck the actual push credential at [D1](OPERATOR-PLAYBOOK.md#d1-run-the-publication-dry-run), before any LFS upload.
+
 ### Safety boundaries
 
 - Never run history rewrites, ref deletion, `reflog expire` or object pruning against the only source copy.

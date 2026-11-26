@@ -162,6 +162,8 @@ Keep the run directory private. `migration_private_dir` uses mode 0700 on Unix a
 
 Fill in `inputs.json` in the run directory using the [field reference](#inputsjson-fields). This step follows S2 because S2 creates the file, and any lookups the values need, such as source refs, are then journaled with the run. `main` and `26A` are example names; the scripts have no default branch names. The operator, approval reference and commit identity are written into every baseline commit, so anyone who can read the target sees them, and changing them means rebuilding the baseline.
 
+Ask which accounts and credential types `gh` will use for each host and which credential Git will use for the target push. Ask whether the baseline may contain workflow files; if unknown, plan for workflow-write access now. Request the required authorization at [A2](#a2-check-the-tools-and-authentication), without asking for tokens or secret values.
+
 Record the freeze, backup and rollback owners and the acceptance checks in `state.json`. Inputs record intent; every action, including `create_if_missing` and `archive_source_after_acceptance`, still needs approval at its gate.
 
 ### S4. Load the inputs in every shell
@@ -249,6 +251,10 @@ This review does not require changing organization settings or granting the migr
 
 ### A2. Check the tools and authentication
 
+Before construction, have the operator confirm access for both hosts and request the needed scopes or permissions. `gh`'s standard browser and classic-token login uses `repo`, `read:org` and `gist`; `gist` is a CLI minimum, not a migration feature. When Git will push with a target OAuth or classic token and the baseline contains or may contain workflows, request `workflow` on that target credential upfront. For a new `gh` browser login use `gh auth login --hostname "$TARGET_HOST" --web --scopes workflow`; for an existing stored OAuth login the operator can authorize `gh auth refresh --hostname "$TARGET_HOST" --scopes workflow`. Do not defer this request to D1.
+
+For fine-grained tokens, GitHub Apps, environment-provided tokens or a separate Git credential, verify the equivalent access through its owner instead; refreshing a stored `gh` login does not change those credentials. Check the actual Git push credential again at D1. Scopes do not grant repository roles, organization approval or SSO access. `admin:org` is not a blanket prerequisite, and `delete_repo` is needed only for a separately approved token-based X9/X10 deletion. See [GitHub CLI and Git authorization](README.md#github-cli-and-git-authorization) for the scope and permission details.
+
 Check `git`, Bash, `gh`, `jq` and Python 3, plus Git LFS when the source uses it and signing tools when signatures are required:
 
 ```bash
@@ -259,7 +265,7 @@ log=$(logfile A2)
 migration_python -m unittest discover -s "$ROOT/gh-to-gh-propagation/tests" -v 2>&1 | tee "$RUN_DIR/$log"
 ```
 
-The log keeps the test results, including any skipped test, which counts as not covered. If a tool is missing, report it and ask for approval to install it; do not skip the checks that need it. If authentication fails, have the operator sign in to that host securely and repeat the check. Keep credential and debug output out of the evidence.
+Inspect the active accounts and granted scopes in the operator's terminal; when a required scope or fine-grained permission is not visible, have its owner confirm it rather than treating it as granted. The log keeps the test results, including any skipped test, which counts as not covered. If a tool is missing, report it and ask for approval to install it; do not skip the checks that need it. If authentication or a required permission check fails, have the operator resolve it securely and repeat the check. Keep credential, `gh auth` and debug output out of the evidence.
 
 ### A3. Record the tooling report
 

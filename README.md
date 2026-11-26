@@ -21,6 +21,7 @@ Both interfaces keep the inputs, checkpoint, journal and reports in the same run
 
 - Agree on the two target branch names: the **base** branch, which becomes the default, and the **development** branch. The guides use `main` and `26A` as examples; the scripts have no defaults. Source refs can have different names from the target branches.
 - Gather the values the playbook's [input reference](gh-to-gh-propagation/OPERATOR-PLAYBOOK.md#inputsjson-fields) lists. The operator name, approval reference and commit identity appear in every published baseline commit.
+- Plan source and target `gh` and Git authorization upfront, including workflow-write access when the baseline may contain workflows; see [GitHub CLI and Git authorization](gh-to-gh-propagation/README.md#github-cli-and-git-authorization).
 - Work through the [prerequisite and publication-blocker checks](gh-to-gh-propagation/README.md#publication-blockers-check-before-construction), including rules inherited from the destination organization or enterprise.
 - Install Git, Bash, the GitHub CLI, `jq` and Python 3, plus Git LFS when the source uses it and signing tools when signatures are required.
 - On Windows, use [Git Bash setup](gh-to-gh-propagation/README.md#windows-git-bash). No WSL installation is required; the shared runtime handles native jq output, Python selection, paths and private-directory ACLs.
