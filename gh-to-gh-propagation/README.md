@@ -2,7 +2,7 @@
 
 This guide explains how to move the active work of a large GitHub repository into a new, lean repository while the original stays untouched as the complete historical archive. It covers the graph design, prerequisite checks, what each script does and why, configuration recreation, validation, governance, risks, rollback and acceptance. Rehearse against disposable repositories first. Before a production cutover, obtain approval from the source and target owners, a maintenance window and a tested recovery path.
 
-To run a migration, follow the [manual operator playbook](OPERATOR-PLAYBOOK.md) or use the [agent interface](../.github/skills/clean-cut-migration/SKILL.md). Both journal every step and ask for two target branch names: the base branch, which becomes the default, and the development branch. The examples use `main` as the base branch and `26A` as the development branch. The base branch is distinct from the synthetic merge base, the shared root commit described in §2. Source and target can be on different hosts, and when a target branch name differs from its source, give the approved full source ref. The [`scripts/`](scripts/) directory implements the procedure and has a local regression suite (§17).
+To run a migration, follow the [manual operator playbook](OPERATOR-PLAYBOOK.md) or use the [agent interface](../.github/skills/clean-cut-migration/SKILL.md). Both journal every step. Supply a nonempty mapping of target branch names to full source branch or lightweight tag refs, and name one mapped target as the GitHub default. Source and target can be on different hosts. The default does not establish a parent, merge base or shared root. The [`scripts/`](scripts/) directory implements the procedure and has a local regression suite (§17).
 
 ## Contents
 
@@ -27,13 +27,7 @@ To run a migration, follow the [manual operator playbook](OPERATOR-PLAYBOOK.md) 
 
 ## 1. Executive summary
 
-Keep the existing repository untouched as the historical archive. Create a new, empty repository and push only a small baseline graph built for it:
-
-- **Diverged tips with one best merge base:** three commits, a shared synthetic base and one child for each branch.
-- **Identical tips:** one commit that both branches point to.
-- **One tip is an ancestor of the other:** two commits that keep that relation.
-
-Merge-base and ancestry results stay meaningful inside the lean repository, and the new commits make no claim to be the old ones.
+Keep the existing repository untouched as the historical archive. Create a new, empty repository and publish only the mapped heads. For each distinct selected source commit and each recursively retained best merge base, build one **new** commit with an approved tree. Alias branches share a commit; different commits with identical trees are not aliases. Ancestor relationships stay intact, but unrelated branches do not acquire a common root. No historical commit, including a source snapshot root or merge-base commit, goes to the target.
 
 This rewrites history. The baseline commits get new object IDs, and the old commit sequence, signed commits, tags, pull requests and release metadata stay in the archive with its refs. If the active repository must keep original commit IDs or detailed ancestry, choose a different, measured scope: keeping every ancestor of the required old tips also keeps the old graph and every object it reaches. Neither a shallow clone nor a local replacement ref gives the repository complete ancestry.
 
@@ -47,52 +41,56 @@ This rewrites history. The baseline commits get new object IDs, and the old comm
 
 ### Topology
 
-The first diagram shows ordinary shared history. `B` is the merge base, and every commit leading to a tip is reachable from at least one branch.
+The first diagram shows one observed pair of source tips. The owners chose `stable` as the target default and also mapped `integration`. The names describe the team's workflow; they tell us nothing about ancestry. Here Git finds one best merge base, `B`.
 
 ```text
 Before migration (example)
 
-      o---o---o---M  main
+      o---o---o---T  stable
      /
 ...-B
      \
-      o---o---A      26A
+      o---o---I      integration
 ```
 
-For diverged tips with one best merge base, the lean topology keeps the approved current trees and one shared baseline. `S` is a new root commit whose tree is the approved historical merge-base tree, or another agreed common baseline tree. `M'` and `A'` are new commits holding the approved current `main` and `26A` trees, and each is a direct child of `S`. Their ancestry is real in the new repository, but it is not the old commit ancestry.
+For this two-tip example, `S` is a new root with the approved tree of `B` (by default its source tree). `T'` and `I'` are new commits holding the approved tip trees. Each is a direct child of `S`. Their ancestry is real in the new repository; none has a historical parent.
 
 ```text
 After migration
 
-       M'  main
+       T'  stable (default)
       /
      S
       \
-       A'  26A
+       I'  integration
 
-git merge-base main 26A  => S
+git merge-base --all stable integration  => S
 ```
 
-The graph keeps whatever relationship exists between the selected source tips, so the topology depends on that relationship:
+Start with all **distinct source tip commits**. For every pair of retained commits, add **all** best common ancestors (`git merge-base --all`); repeat with newly retained nodes until no node is added. No common ancestor contributes nothing. For each retained node, keep only its **immediate retained ancestors** as parents: omit a proposed parent when another retained ancestor lies between it and the child. Build synthetic commits in parent-before-child order. Map each target to the new commit for its source tip. For example:
 
 | Source-tip relation | Lean topology | Result |
 |---|---|---|
-| Same commit | One commit `S`; both `main` and `26A` point to it. | Identical tips; merge base `S`. |
-| `main` is an ancestor of `26A` | `S` (root, `main` tree) -> `A'` (`26A` tree). `main` points to `S`, `26A` to `A'`. | `main` stays an ancestor of `26A`; merge base `S`. |
-| `26A` is an ancestor of `main` | `S` (root, `26A` tree) -> `M'` (`main` tree). `26A` points to `S`, `main` to `M'`. | `26A` stays an ancestor of `main`; merge base `S`. |
-| Diverged, with exactly one best merge base | `S` (approved base tree) with direct children `M'` and `A'`. | Neither tip is an ancestor of the other; merge base `S`. |
-| No merge base, several best merge bases, or inconsistent ancestry evidence | None. | Stop until the owners approve a consolidation decision. |
+| Same commit | One commit `S`; both `stable` and `integration` point to it. | Identical tips; merge base `S`. |
+| `stable` is an ancestor of `integration` | `S` (`stable` tree) -> `I'` (`integration` tree). | `stable` stays an ancestor of `integration`; merge base `S`. |
+| `integration` is an ancestor of `stable` | `S` (`integration` tree) -> `T'` (`stable` tree). | `integration` stays an ancestor of `stable`; merge base `S`, even though `stable` is the default. |
+| Diverged, with exactly one best merge base | `S` (approved base tree) with direct children `T'` and `I'`. | Neither tip is an ancestor of the other; merge base `S`. |
+| Inspection finds no common ancestor for `stable` and `docs/handbook` | Each line keeps its own ancestry; neither acquires a parent from the other. | No common ancestor; do not force a merge. |
+| Criss-cross with best bases `P` and `Q` | Retain synthetic counterparts of **both**, and recursively retain their best base(s) too. | The target can report multiple best bases; choosing just one would change later merges. |
+| A selected merge bridges two otherwise unrelated selected tips | The bridge descends from both synthetic lines; the lines can still have separate roots. | `merge-base --all` of the original pair remains empty, even though a selected descendant reaches both. |
+
+These are examples, not disjoint modes. One migration can contain aliases, chains, disconnected histories, criss-crosses and a bridging merge. A single mapped branch produces a single synthetic tip. Parents are sorted by source OID for deterministic order; **reachability, not historical first-parent semantics**, is preserved. Test release tooling that follows `--first-parent`. Original root snapshots and merge bases contribute **trees**, never historical commit objects, archive parent edges or extra public refs.
 
 The optional investigation flow (§11) runs in a disposable developer clone. It fetches archive objects into local-only refs and can add local replacement mappings for inspection. Those refs stay local, and the archive remote is never a push destination.
 
 ```text
 Investigation clone only (not the published repository)
 
-lean/main --- M'                 archive/main --- ... --- M
-                 \                                  /
-                  local refs/replace/* mapping ----
+lean/stable --- T'               archive/stable --- ... --- T
+                 \                                        /
+                  local refs/replace/* mapping -----------
 
-lean/26A  --- A'                 archive/26A  --- ... --- A
+lean/integration --- I'          archive/integration --- ... --- I
 ```
 
 The mapping line is conceptual and adds no parent edge to the lean repository. A `git replace` ref changes object lookup only for local commands that honor replacement refs; the remote repository's graph stays as published.
@@ -102,7 +100,7 @@ The mapping line is conceptual and adds no parent edge to the lean repository. A
 | Technique | Object IDs and graph | History tools | Assessment |
 |---|---|---|---|
 | Keep old tips and all their ancestors | Unchanged when nothing is rewritten. | Log, blame, bisect and merges work on the original history. | Use only when keeping history outweighs size reduction. |
-| New baseline commits over a shared synthetic base | All IDs are new; the migration manifest records the source IDs. | Explicit, stable merge base; normal merges work. Old history stays in the archive. | **Recommended** when current content and a common integration point matter more than old commit identity. |
+| New baseline commits over retained synthetic ancestors | All commit IDs are new; the manifest records their source IDs. | Best bases and ancestry among selected tips remain meaningful; old history stays in the archive. | **Recommended** when approved snapshots and their merge relationships matter more than old commit identity. |
 | Rewrite with a tool such as `git filter-repo` | Rewrites affected commits, trees and tags; signatures on rewritten objects no longer verify. | Keeps a selected graph while removing paths or blobs; every retained descendant can get a new ID. | Use when selected history is required. Rehearse on a copy, inspect every ref and measure the result. |
 | Shallow clone or deepen | Commits at the shallow boundary act as roots; history is incomplete. | Some ancestry and merge operations are limited and can change as the clone deepens. | Suits bandwidth-limited working clones. It cannot prove a real common ancestor. |
 | `.git/info/grafts` | Changes apparent parentage locally without rewriting stored commits. | Local and fragile. | Deprecated by Git in favor of replacement refs ([`git replace`](https://git-scm.com/docs/git-replace)). Unsuitable for the target graph. |
@@ -113,20 +111,18 @@ The mapping line is conceptual and adds no parent edge to the lean repository. A
 - **Rewriting:** path selection and ref policy decide the result. A rewrite leaves old objects in place while old refs or other reachable commits still hold them.
 - **Replacement refs:** every Git command uses them by default except reachability traversal such as prune, pack transfer and `fsck`, and they disable commit-graph use ([`git replace`](https://git-scm.com/docs/git-replace)). They change neither server-side ancestry nor repository size, and ordinary history views can traverse the replaced-in archive graph.
 
-[`git merge-base`](https://git-scm.com/docs/git-merge-base) can find more than one best common ancestor in criss-cross histories, and without `--all` the one it returns is unspecified. Before building commits, compare the tips, require exactly one best merge base, and check whether either tip equals it so that the equal and ancestor cases above are kept. If the source has several best merge bases, or the tips are not the approved baselines, stop until the owners choose and document a consolidation tree. `build-baseline.sh` exits 1 on several merge bases rather than choosing one.
+[`git merge-base`](https://git-scm.com/docs/git-merge-base) without `--all` can return an unspecified member of a set of best bases. The graph plan preserves the set. A changed mapping, unexpected edge, missing object or moved frozen ref needs investigation and fresh approval; several best bases or no base at all are not errors.
 
 ## 3. Recommended approach and trade-offs
 
-Use the **new shared-root baseline** when all of these hold:
+Use the **new snapshot graph** when all of these hold:
 
 1. The source stays available as the unchanged historical archive.
-2. The active content is exactly the two approved branch snapshots, with a documented common baseline tree.
+2. The active content is the approved set of branch snapshots and the approved trees of all retained merge bases.
 3. New commit IDs and a shorter active history are acceptable.
 4. Merges and comparisons happen inside the new repository; nobody needs to merge against old source commits across repositories.
 
-The synthetic base tree normally comes from the single approved source merge-base commit. The owners decide whether to use that full tree, a cleaned tree or another common integration snapshot.
-
-[`git commit-tree`](https://git-scm.com/docs/git-commit-tree) creates a commit from a tree and explicitly supplied parents, so the baseline commits carry the current trees without importing source parents. Because each commit holds a complete snapshot, the migration manifest records each source ref, source commit and tree, target commit, the selected common-base commit and tree, the operator, the date and the approval reference (§14). Present the baseline commits as new commits: old authorship and signatures do not carry over.
+[`git commit-tree`](https://git-scm.com/docs/git-commit-tree) creates a commit from a tree and explicitly supplied synthetic parents. Each tree initially matches the source; owners can approve a cleaned tree for a particular retained node, not an arbitrary new edge. The manifest records the source-to-synthetic graph, per-node source and approved trees, operator, date and approval reference. Old authorship and signatures do not carry over.
 
 If developers need an older commit sequence in the active repository, run a measured `git filter-repo` project instead, with a full ref inventory and explicit rules for which paths and commits to keep. A rewrite does not automatically keep every merge semantic, tag signature, release reference or platform object, so compare the rewritten graph and representative merge results with the requirements before choosing it.
 
@@ -135,7 +131,7 @@ If developers need an older commit sequence in the active repository, run a meas
 ### Decisions and approvals
 
 - Name the accountable source and target repository owners, the migration operator, the security reviewer and the go/no-go approver.
-- Record the source refs and target names for both branches, then the approved source commit and tree IDs, the common-base decision, content exclusions, the target visibility and access model, and the cutover window.
+- Record every source-ref-to-target mapping, the target default, approved plan (all source commits, source/approved trees and parents), content exclusions, target visibility and access model, and the cutover window.
 - Decide which issues, pull requests, discussions, projects, releases, packages, wikis and audit records stay only in the archive and which are recreated or linked.
 - Decide whether branch protection, rulesets, workflow permissions, environments, deployment approvals and required status checks stay equivalent or change on purpose.
 - Freeze or coordinate writes during the final baseline capture. If a source branch advances, recapture, reapprove and rebuild; publish no stale snapshot.
@@ -210,7 +206,7 @@ Start this checklist at intake and keep it open until publication. Record each r
 |---|---|
 | Intake: tooling, access and host | The operator checks Bash, Git, `gh`, `jq`, Python, LFS and signing tools where needed, host and API versions, and the canonical source identity. The target owner confirms the destination, access and the right to create the initial branches. |
 | Before creation: destination policies and integrations | Organization and enterprise owners identify branch and push rulesets, creation restrictions, signature, metadata and file policies, Actions policies, and installed apps and webhooks, including integrations triggered by creation itself. |
-| After preparation, before build: the actual target | The API identity and visibility match the approved target, it is active, `git ls-remote` succeeds with no output, and Actions are disabled and verified under approval. The rules for both branch names are read in [playbook step A9](OPERATOR-PLAYBOOK.md#a9-read-the-target-rules) and reviewed with the owner. |
+| After preparation, before build: the actual target | The API identity and visibility match the approved target, it is active, `git ls-remote` succeeds with no output, and Actions are disabled and verified under approval. Read the rules for **each** mapped target, including aliases, in [playbook step A9](OPERATOR-PLAYBOOK.md#a9-read-the-target-rules) and review them with the owner. |
 | Before freeze and build: source, content and LFS | Production, archival, and non-test rehearsals require a source-owner-confirmed freeze window. A rehearsal on an explicitly designated test repository may record an owner-approved freeze waiver; B2 ref capture and D1/D3 drift checks remain mandatory, and any mismatch blocks publication. A durable full Git/LFS backup is strongly recommended and any omission is recorded, but is not a gate while the source remains unarchived. Archival still requires a verified retained backup. Review retained trees, Git file and pack limits, the LFS endpoint and quota, submodules and archive dependencies; payloads referenced by the target trees must still be available for publication and verification. |
 | Immediately before publication: manifest and drift | A successful publisher dry run against the exact manifest and destination: approved refs and OIDs, a still-frozen source, a still-empty target, Actions and rules, pack size, files and the LFS plan (§6.6). |
 
@@ -236,7 +232,7 @@ The target starts empty and receives only approved refs. Inventory the source re
 
 | Ref or metadata | Target treatment | Reason |
 |---|---|---|
-| The two approved branch refs | Recreate at the new baseline commits. | Names and OIDs must match the manifest. |
+| All mapped target heads | Create at their synthetic tip commits. | The exact set of names and OIDs must match `target_refs`; an internal node needs no published ref. |
 | Other branches | Leave out by default. Recreate only branches with an owner, a purpose and an approved new baseline. | Stale or abandoned branches can keep old commits and blobs reachable. |
 | Tags (`refs/tags/*`) | Leave out. Recreate approved current release tags once the owners decide what each tag means in the new graph. | Pushing an old annotated tag can bring the historical graph with it. Recreated tags have new targets and IDs, so their signatures cannot carry over unchanged. |
 | Notes, replace refs, custom namespaces | Leave out unless required and reviewed. | They can retain objects or alter views. `refs/replace/*` stays in local investigation clones. |
@@ -259,11 +255,11 @@ The target must list no refs before the first push (playbook step A7). After pub
 
 ## 6. Migration procedure
 
-This section explains what each step does and why, and shows the output each script printed in a local rehearsal. The [operator playbook](OPERATOR-PLAYBOOK.md) has the commands to run, in order, with the journal and gates; the invocations below use its variables (`$SCRIPTS`, `$BACKUP`, `$CONSTRUCTION`, `$MANIFEST`, `BRANCH_ARGS` and so on). The automation is in [`scripts/`](scripts/) (§17).
+This section explains the [operator playbook](OPERATOR-PLAYBOOK.md) commands. Use its numbered steps, journal and gates in order; examples below use its variables (`$SCRIPTS`, `$BACKUP`, `$CONSTRUCTION`, `$BRANCHES_FILE`, `$APPROVED_PLAN`, `$MANIFEST`). The automation is in [`scripts/`](scripts/) (§17).
 
 Source and target can be on different hosts, for example two GitHub Enterprise Cloud enterprises with data residency (GHE.com). The API scripts take explicit hosts, Git operations use the supplied URLs, and each host needs its own credentials. For GHE.com, pass `SUBDOMAIN.ghe.com` as the `gh` host and `gh` resolves the API endpoint.
 
-`git clone --mirror` copies every advertised ref, including any `refs/replace/*` the source publishes. Git applies replacement refs by default, so `rev-parse`, `rev-list` and `log` in a mirror can return a replaced commit or tree, and a baseline built from those answers would miss the approved source tree. The playbook exports `GIT_NO_REPLACE_OBJECTS=1` for the whole session. `build-baseline.sh`, `publish-baseline.sh`, `rank-blobs.sh` and `verify-lean-repo.sh` also set it themselves, and `build-baseline.sh` reports the number of replacement refs it ignored.
+`git clone --mirror` copies every advertised ref, including `refs/replace/*`. Git applies replacements by default, so `rev-parse`, `rev-list` and `log` could otherwise see a replaced commit or tree. The playbook exports `GIT_NO_REPLACE_OBJECTS=1` for the whole session; the construction, publication, ranking and verification scripts also disable replacements.
 
 ### 6.1 Back up and create a separate construction mirror
 
@@ -286,52 +282,26 @@ The ranking is a review list, not a deletion list: check each path and whether i
 
 ### 6.3 Identify and freeze the baselines
 
-`build-baseline.sh inspect` resolves both source refs to commit and tree IDs and finds the best merge bases. It is read-only and prints `KEY=VALUE` lines, which the playbook saves to `reports/inspect-<attempt>.txt` and reads as data. In a local rehearsal with diverged tips and one Git LFS file (`asset.bin` is its 126-byte pointer), this invocation:
+New runs use `clean-cut-migration-inputs/v3`. A `branches` example is `{"default":"stable","mappings":[{"target":"integration"},{"target":"stable","source_ref":"refs/heads/stable"},{"target":"release/long-term","source_ref":"refs/tags/lts-cut"}]}`. The default must be a mapped target. `integration` defaults to `refs/heads/integration`; omission, null and blank have the same meaning. A tag must point directly to a commit, not an annotated tag object. Multiple names may select the same tip. Normalize once per attempt using [S4](OPERATOR-PLAYBOOK.md#s4-load-the-inputs-in-every-shell); do not change the recorded inputs:
 
 ```bash
-bash "$SCRIPTS/build-baseline.sh" inspect --git-dir "$CONSTRUCTION" "${BRANCH_ARGS[@]}"
+# Creation forms; S4 and B8 guard against overwriting existing evidence.
+(set -C; jq -ec --arg layout graph -f "$SCRIPTS/branch-inputs.jq" "$INPUTS" > "$BRANCHES_FILE")
+(set -C; bash "$SCRIPTS/build-baseline.sh" inspect --git-dir "$CONSTRUCTION" \
+  --branches-file "$BRANCHES_FILE" > "$INSPECT")
 ```
 
-printed:
+The branch reader returns `{default,mappings:[{target,source_ref}]}` for v1, v2 and v3 with `--arg layout graph`. Inspection resolves the frozen refs in a full mirror and prints **only** a JSON `lean-baseline-plan/v1` on stdout. Its `default_branch`, `branches:[{target,source_ref,source_commit}]` and `nodes` describe §2's graph. Each `nodes[<source commit>]` contains `source_tree`, `parents` (retained **source** commit IDs) and `tree` (initially `source_tree`). Keep this inspection intact even when owners reject it. Shallow repositories and `info/grafts` cannot establish the required ancestry.
 
-```text
-OBJECT_FORMAT=sha1
-MAIN_REF=refs/heads/main
-MAIN_SOURCE=da4b1520feb44552955e0c0ae6ab2a93d86c9367
-MAIN_TREE=d78e67e8519c86f268d8b308e102f0b1a61bc993
-MAINT_REF=refs/heads/26A
-MAINT_SOURCE=e95e8cca3577b268a4f9944c311b86e6f15e9065
-MAINT_TREE=36212a9441f8922155a9a2ee7be012c15865ece4
-BASE_COUNT=1
-MERGE_BASE=3fa3541a5191faa31404ad4ac4f62ed2ef457153
-BASE_SOURCE_TREE=44f34abe3512aa747ec9ff24c1637cd9ae898a9d
-RELATION=diverged
-REPLACE_REFS_IGNORED=0
-UNIQUE_BLOBS=6
-UNIQUE_BLOB_BYTES=184
-MAX_BLOB_BYTES=126
-MAX_BLOB_PATH=asset.bin
-BLOBS_OVER_100MIB=0
-GITLINKS=0
-```
-
-- `RELATION` is `equal`, `main-ancestor`, `maint-ancestor` or `diverged`, and selects the topology in §2. `no-merge-base` and `multiple-merge-bases` make `inspect` exit 1 so that nobody picks an arbitrary base.
-- The `MAIN_*` and `MAINT_*` labels are the scripts' legacy names for the base and development branches.
-- `--base-branch` and `--development-branch` are the primary flags; `--main-branch` and `--maint-branch` are their legacy aliases. Both subcommands require the two names and exit 2 when a name is empty, two values for one name conflict, the names are identical, `git check-ref-format` rejects a name, one name is a directory prefix of the other, or `--ref-prefix` is invalid.
-- Both subcommands stop on a shallow repository or `info/grafts`. Both ignore replacement refs, print a warning on stderr when any exist, and `inspect` reports the count as `REPLACE_REFS_IGNORED`.
-- Blob statistics cover the two tip trees, plus the merge-base tree when there is exactly one.
-
-Record the output and have the owners approve `MAIN_SOURCE`, `MAINT_SOURCE` and the merge-base decision. `build` re-resolves the refs and stops if they moved. Take the merge base from `inspect` rather than `git merge-base --fork-point`, which can depend on reflog information and so does not give a durable common ancestor.
+**Recorded runs:** the legacy no-layout branch reader still returns the pair fields for old v1/v2 inputs. The old builder interface (`--base-branch`/`--development-branch` or `--main-branch`/`--maint-branch`, `--main-ref`/`--maint-ref`, approved commit and optional tree flags) remains available for pair runs with their original approvals. Its `KEY=VALUE` output and v1 manifest are not graph-plan JSON. Do not mix the interfaces; keep old manifests and use the same publisher/verifier flags without conversion.
 
 ### 6.4 Decide the minimum new graph
 
-Document the selected base commit and tree and both baseline tree IDs. Playbook step B10 ranks the blobs in the three selected trees and lists their contents so that the owners can review required content and large files.
+Review every node, not only branch tips. [B9–B11](OPERATOR-PLAYBOOK.md#b9-read-the-inspection-values) make a draft, feed distinct `.nodes[].tree` IDs to `rank-blobs.sh -- --stdin` and `git rev-list --objects --disk-usage --stdin`, and list the trees for review. A file retained only at an internal merge base still counts towards size, policy and LFS quotas.
 
 For future clean-cut migrations, recommend Git LFS for retained non-text assets by default, while keeping text files in Git. Identify unusually large text files in the post-migration note. This is a recommendation, not automatic authorization to rewrite content: owners approve any cleaned trees and the exact overrides.
 
-The new graph holds only the selected baseline trees, the minimum commits that the tip relation needs, and the objects those trees reference. Intermediate historical commits stay behind. If a selected tree contains a disallowed large object, first create an approved cleaned tree by removing or replacing that content in a controlled working tree, and have the product owners verify the new state. Filtering a current tree changes its contents, so record and approve it as a content change.
-
-Pass a cleaned tree to `build` with `--main-tree`, `--maint-tree` or `--base-tree`; the manifest records both the source tree and the override. `--base-tree` is accepted only for diverged tips, and `build` exits 2 otherwise. With equal tips, the approved base and development trees must be identical, or `build` exits 1.
+If cleanup is required, create a reviewed tree object in the construction mirror, diff it against `source_tree` and change only that node's `tree` in the draft. There is one approved tree per node, shared by any aliases. Filtering content requires explicit product-owner approval; it is not permission to change parents, delete a mapping or choose a more convenient merge base. Remeasure the final draft.
 
 Also look for content that still depends on the archive:
 
@@ -339,40 +309,30 @@ Also look for content that still depends on the archive:
 - `.gitmodules` URLs can point at the archive's organization, and relative URLs such as `../shared-lib.git` resolve against the new repository's URL.
 - Workflows, build files and documentation can name the archive repository.
 
-Playbook step B10 prints `.lfsconfig` and `.gitmodules` from both tips and searches both tips for the source repository name. Decide for each hit whether to change it in a cleaned tree or approve it; §10 rechecks the published repository.
-
-The archive backup and construction mirror keep the original source refs and objects on purpose. Only the two migration refs go to the fresh target, and §10 checks object reachability and size on a fresh mirror of the target after publication.
+Playbook step B10 inspects `.lfsconfig`, `.gitmodules` and archive references across all proposed trees. Review workflows and all large blobs there too. Decide each hit before construction; §10 checks the published result. The backup and construction mirror retain source history by design. Only the mapped target heads and their reachable synthetic graph go to the fresh target.
 
 ### 6.5 Build the baseline commits locally
 
-Build only after the owners approve the inspected commits. `build` writes only to the construction mirror and never touches the archive backup or the source remote. In the same rehearsal, this invocation:
+At C1, save the final draft to a new `reports/approved-plan-<attempt>.json`, compare it to the original inspection allowing only `tree` edits, and obtain approval by file path and hash. Record the identity, signing decision, content overrides, measurements and size goal. C2 checks that hash and builds in the construction mirror only. With the approved identity exported, the unsigned invocation is:
 
 ```bash
-bash "$SCRIPTS/build-baseline.sh" build --git-dir "$CONSTRUCTION" "${BRANCH_ARGS[@]}" \
-  --main-commit "$MAIN_SOURCE" --maint-commit "$MAINT_SOURCE" \
-  --approval CHG-1234 --operator "Migration Operator" --manifest "$MANIFEST"
+bash "$SCRIPTS/build-baseline.sh" build --git-dir "$CONSTRUCTION" \
+  --branches-file "$BRANCHES_FILE" --approved-plan "$APPROVED_PLAN" \
+  --approval "$APPROVAL" --operator "$OPERATOR" --manifest "$MANIFEST"
 ```
 
-printed:
+`build` ignores replacement refs, re-resolves each source ref and recomputes the whole plan. Any unapproved mapping, moved tip, changed source tree or parent, missing node or invalid approved tree stops the build. New commits use the node's approved tree and only the synthetic commits of its listed parents; source IDs in trailers are provenance, not parent links.
 
-```text
-RELATION=diverged
-BASE_NEW=e08b4db82a0fd742bb30a3c020b6c0b2a236d8d4
-MAIN_NEW=b8006e9cf24fe36d612e5034631cb57f54b73820
-MAINT_NEW=257c5be3043f4c6f92aa75b0e61c41f5aab17f62
-MANIFEST=lean-baseline-manifest.json
-```
+The resulting `lean-baseline-manifest/v2` contains:
 
-`build` runs these steps:
+| Field | Meaning |
+|---|---|
+| `default_branch`, `branches`, `nodes` | As approved; each source-keyed node additionally has `commit`, its synthetic commit ID. `parents` still names **source keys**, so use `nodes[parent].commit` to compare actual Git parents. |
+| `baseline.commit_count`, `baseline.ref_prefix`, `baseline.construction_refs` | Number of retained nodes, the construction namespace, and the map of local ref names to synthetic tip IDs. Only `<ref_prefix>/heads/<target>` is created for each target; an internal node is reachable from a tip. There is no extra `BASE` or root ref in v2. |
+| `target_refs` | Map of `refs/heads/<target>` to synthetic tip commit, unchanged in form from v1. Aliases have distinct keys but the same OID. This map, not the entire construction mirror, defines publication. |
+| Metadata | Approval reference, operator, author/committer identities, creation time, object format, Git version and signing state. |
 
-1. Refuses a shallow repository or `info/grafts`, ignores replacement refs, and refuses to overwrite an existing manifest.
-2. Re-resolves the source refs and stops if either differs from the approved full commit ID (drift).
-3. Requires exactly one best merge base and builds the topology for the tip relation (§2): one commit for equal tips, two for an ancestor pair, three for diverged tips. It always creates three construction refs, which with the default `--ref-prefix` are `refs/migration/BASE` and `refs/migration/heads/<branch>` for each branch. With equal tips all three point to one commit; in the ancestor cases `BASE` points to the same commit as the ancestor branch.
-4. Writes each commit with `git commit-tree` and records provenance as trailers: `Source-Ref`, `Source-Commit`, `Source-Tree`, `Baseline-Tree`, `Migration-Approval` and `Migration-Operator`.
-5. Checks the new trees, merge base and ancestry, then creates the construction refs in one atomic, create-only ref transaction.
-6. Writes the manifest (schema `lean-baseline-manifest/v1`): object format, relation, source commits and trees, the source merge base, new commits and trees, tree overrides, signing state, construction refs and the exact `target_refs` to publish.
-
-A failure before the ref transaction creates no refs, although it can leave unreferenced commit objects. A failure while writing the manifest can leave the construction refs and a `<manifest>.tmp.<pid>` file; reconcile them before rebuilding. The playbook shows how to inspect the new graph and how to delete construction refs before a rebuild.
+[C3](OPERATOR-PLAYBOOK.md#c3-check-the-manifest-and-the-new-graph) checks the manifest against the approval and compares the entire reachable graph, including every direct parent and root. After a partial build inspect both refs and manifest before retrying; neither alone proves a completed build. C4 preserves old evidence and uses fresh paths and approvals for a pre-publication rebuild.
 
 Author and committer identity come from `GIT_AUTHOR_*` and `GIT_COMMITTER_*` or Git config. Set approved values, and also set `GIT_AUTHOR_DATE` and `GIT_COMMITTER_DATE` if the build must be reproducible. The new commits carry neither source authorship nor signatures.
 
@@ -380,7 +340,7 @@ Author and committer identity come from `GIT_AUTHOR_*` and `GIT_COMMITTER_*` or 
 - Commit-metadata rules, such as committer-email or message patterns, also apply to these commits.
 - Confirm that the target host supports the object format before building.
 
-A new root commit does not remove large blobs that are present in the approved current trees.
+A new graph does not remove large blobs present in any approved tree.
 
 ### 6.6 Pre-publication gates
 
@@ -404,48 +364,39 @@ How each gate is checked:
 - **Target identity:** `--target-url` must match, exactly and case-sensitively, the `clone_url` or `ssh_url` the API returns for `--target-host` and `--target-repo`, or the `ssh://` form of that `ssh_url`. The script rejects redirected API identities, HTTP Git redirects, and `url.*.insteadOf` or `pushInsteadOf` settings that affect the target. Git and LFS publication use that checked repository, and a different `--target-lfs-url` is rejected. Keep URLs canonical and Git configuration stable for the whole publication window. `--no-api-checks` accepts only a target path starting with `/`, `./` or `../`, a `file:///` URL, or a Windows drive-letter or UNC path when running in Git Bash.
 - **Empty target:** create the repository without initial files. A successful `git ls-remote "$TARGET_URL"` prints nothing. The script checks again immediately before pushing and aborts on a lookup failure; an error never counts as an empty target. Empty-ref leases stop the push from updating a branch created concurrently.
 - **Not archived and Actions disabled:** the API must report `archived` and Actions `enabled` as `false`; an unknown value fails. Neither operator path uses `--allow-actions-enabled`. Enable Actions only under approval after §6.8 and parity (§9).
-- **Rules:** the script reads the active rules for both branch names from `rules/branches/<name>`, which includes rules inherited from organization and enterprise rulesets. Any active rule requires `--rules-reviewed`, passed after the owner review in [playbook step A10](OPERATOR-PLAYBOOK.md#a10-review-the-rules-and-integrations). The flag records that review and lifts no rule. A `required_signatures` rule always stops an unsigned build, with or without it.
-- **Limits:** the script measures the pack with `git pack-objects` against `--max-push-bytes` (default 2,000,000,000 bytes) and lists blobs above 100 MiB. If either check fails, build cleaned trees that move the files to Git LFS or out of the repository (§6.4).
-- **LFS:** the script detects LFS from `filter=lfs` in a `.gitattributes` file at any depth in the three baseline trees, and then requires `git-lfs` and a target endpoint. Whether or not LFS is used, it reads the root `.lfsconfig` at both branch tips and stops when that file sets an LFS endpoint or fetch filter, until the owners approve it (`--lfsconfig-reviewed`). Confirm that Git LFS is enabled for the target and has enough storage.
+- **Rules:** the script reads the active rules for every mapped branch name from `rules/branches/<encoded-name>`, including rules inherited from organization and enterprise rulesets. Any active rule requires `--rules-reviewed`, passed only after the owner review in [A10](OPERATOR-PLAYBOOK.md#a10-review-the-rules-and-integrations). The flag lifts no rule. A `required_signatures` rule on even one name stops an unsigned build. Recheck effective policies after E3 sets the default branch.
+- **Limits:** the script measures a `git pack-objects` pack reachable from the manifest tip OIDs against `--max-push-bytes` (default 2,000,000,000 bytes), and detects blobs above 100 MiB anywhere reachable. This includes every internal node without packing source history. If a check fails, obtain approval for cleaned trees that move the files to Git LFS or out of the repository, remeasure and rebuild (§6.4).
+- **LFS:** the script detects `filter=lfs` in `.gitattributes` at any depth across all approved trees, and then requires `git-lfs` and a target endpoint. Even without LFS attributes it checks root `.lfsconfig` files, including at internal nodes; an endpoint or fetch filter blocks publication until reviewed (`--lfsconfig-reviewed`). Confirm that Git LFS is enabled for the target and has enough storage.
 - **Apps and webhooks:** review `gh api --hostname "$TARGET_HOST" orgs/ORG/installations` and `orgs/ORG/hooks`, and record which ones will act on the new repository. They keep working while Actions is disabled.
 
 ### 6.7 Publish only approved refs
 
-[Playbook steps D1 to D3](OPERATOR-PLAYBOOK.md#stage-d-publish-and-verify) run the preflight, which changes nothing, and after publication approval repeat the same arguments with `--apply`. The rehearsal ran against local bare repositories, so it used `--no-api-checks`:
+[Playbook steps D1 to D3](OPERATOR-PLAYBOOK.md#stage-d-publish-and-verify) run the preflight, which changes nothing on the target, and after publication approval repeat the same arguments with `--apply`. The publisher accepts both manifest schemas. For a hosted dry run:
 
 ```bash
 bash "$SCRIPTS/publish-baseline.sh" --manifest "$MANIFEST" --git-dir "$CONSTRUCTION" \
-  --source-url "$SOURCE_URL" --target-url "$TARGET_URL" --no-api-checks
+  --source-url "$SOURCE_URL" --target-url "$TARGET_URL" \
+  --target-host "$TARGET_HOST" --target-repo "$TARGET_REPO" \
+  --max-push-bytes "$(jq -er '.max_push_bytes' "$INPUTS")"
 ```
 
-Preflight output:
-
-```text
-[2026-11-19T13:27:45Z] Manifest, construction refs, and trees agree.
-[2026-11-19T13:27:45Z] Source refs still match the approved commits.
-[2026-11-19T13:27:45Z] Target advertises no refs.
-[2026-11-19T13:27:45Z] Estimated pack size: 1341 bytes; no blob exceeds 100 MiB.
-[2026-11-19T13:27:45Z] LFS in use; uploads are pinned to file:///tmp/lean-rehearsal/target.git.
-[2026-11-19T13:27:45Z] DRY RUN: preflight passed; would push 257c5be3043f4c6f92aa75b0e61c41f5aab17f62:refs/heads/26A b8006e9cf24fe36d612e5034631cb57f54b73820:refs/heads/main to file:///tmp/lean-rehearsal/target.git. Re-run with --apply.
-```
-
-The preflight checks that the manifest, construction refs and branch-tip trees agree, that the source refs still match the approved commits, and every gate marked *(script)* in §6.6. With API checks, the LFS endpoint is the API's HTTPS `clone_url` plus `/info/lfs`, also for an SSH Git target, and an explicit `--target-lfs-url` must match it. With `--no-api-checks` and LFS in use, a `file://` target URL doubles as the LFS endpoint, and a plain path needs `--target-lfs-url`.
+The preflight checks the source and synthetic graph, construction refs and every mapped source ref against the manifest, then the script-enforced gates in §6.6. With API checks, the LFS endpoint is the API's HTTPS `clone_url` plus `/info/lfs`, also for an SSH Git target, and an explicit `--target-lfs-url` must match it. Only isolated local fixtures use `--no-api-checks`; with LFS a `file://` fixture target also serves as its LFS endpoint, while a plain path needs `--target-lfs-url`.
 
 With `--apply` the script:
 
-1. If the baseline uses LFS, uploads the LFS objects reachable from the manifest's construction refs, which cover both branch tips and their common baseline. Both `lfs.url` and `lfs.pushurl` are pinned to the checked endpoint, so a committed `.lfsconfig` cannot redirect the upload.
-2. Rechecks both source refs against the approved commits and checks again that the target advertises no refs. Any lookup failure stops publication.
-3. Runs one `git push --atomic --no-follow-tags` with explicit `<oid>:refs/heads/<branch>` refspecs and `--force-with-lease=<ref>:` for each branch. An empty expected value means the ref must not exist, so these leases permit creation only. There is no `--mirror`, wildcard, tag push or unconditional force.
+1. If LFS is used, streams the manifest's construction refs to `git lfs push --all … --stdin`. These refs reach the entire approved graph, including internal-node-only payloads. Both `lfs.url` and `lfs.pushurl` are pinned to the checked endpoint.
+2. Rechecks every mapped source ref against its approved commit and checks again that the target advertises no refs. Any lookup failure stops publication.
+3. Writes explicit `<oid>:refs/heads/<target>` refspecs into a private, temporary push-only remote configuration, not a giant command line. One `git push --atomic --no-follow-tags --force-with-lease` uses that remote; it has no fetch mapping or remote-tracking state, so the leases expect absent refs and permit creation only. There is no wildcard, mirror push, tag push or unconditional force.
 4. Requires a successful `git ls-remote --refs` on the target to equal the manifest's `target_refs` exactly. A failed listing after the push reports unverified publication; inspect the target before retrying.
 
 What publication guarantees, and where it stops:
 
-- `--atomic` makes the Git ref update all-or-nothing: if the server rejects either branch, for example because of a ruleset, neither branch is created ([`git push`](https://git-scm.com/docs/git-push)). It does not cover the earlier LFS upload or any later API change. After a failed Git push the target can hold uploaded LFS objects but no refs; delete and recreate the target before retrying if the owners require a clean repository.
+- `--atomic` makes the Git ref update all-or-nothing: if the server rejects any branch, none of the mapped heads is created ([`git push`](https://git-scm.com/docs/git-push)). It does not cover the earlier LFS upload or any later API change. After a failed Git push the target can hold uploaded LFS objects but no refs; if the owners require a clean repository, preserve it and obtain the separate X9 deletion/recreation approval.
 - A transport failure can leave the outcome unknown even when the server accepted the atomic update, so inspect the target after a nonzero exit. The script's checks lock neither host: keep source writes frozen, Actions disabled, and target access and configuration stable throughout.
 - Exit status `0` from `git lfs push` does not show that every object reached the target. The proof is §10, which downloads every object from the target endpoint and runs `git lfs fsck` on every published commit.
 - Neither push copies tags, other branches, `refs/replace/*`, notes or platform objects.
 
-[Playbook step E3](OPERATOR-PLAYBOOK.md#e3-apply-the-configuration-and-set-the-default-branch) sets the target's default branch to the base branch with owner approval. The source stays unarchived until the final gate.
+[Playbook step E3](OPERATOR-PLAYBOOK.md#e3-apply-the-configuration-and-set-the-default-branch) sets and verifies the explicit approved target default with owner approval. The source stays unarchived until the final gate.
 
 ### 6.8 Recreate GitHub configuration and cut over
 
@@ -462,7 +413,7 @@ A Git push carries refs and objects only. GitHub settings and product data each 
 | Area | Treatment |
 |---|---|
 | Identity, visibility, description, homepage, topics | The target owner decides name and visibility; `recreate-config.sh` copies the rest (§8). |
-| Default branch | Set it to the approved base branch after publication. |
+| Default branch | Set it to `branches.default` after publication; read it back before treating any source/target difference as intentional. |
 | Branch protection and rulesets | Recreate them from reviewed policy; check the target refs and bypass actors. |
 | Permissions, teams, outside collaborators | Grant least privilege on the target. |
 | `CODEOWNERS`, `.github/`, workflows | Include only approved files in the baseline trees; review owners and workflow references. |
@@ -646,45 +597,19 @@ For each check, journal the command and output, the expected result, the operato
 
 ### 10.1 Automated graph, object and LFS verification
 
-Take a fresh mirror of the target after publication and run [`scripts/verify-lean-repo.sh`](scripts/verify-lean-repo.sh). It reads the mirror and the manifest and writes to no remote. Against GitHub, [playbook step D4](OPERATOR-PLAYBOOK.md#d4-verify-a-fresh-mirror) passes `--lfs-url "${TARGET_URL%/}/info/lfs"`. The §6 rehearsal published to a local bare repository, whose `file://` URL is also its LFS endpoint, with `$SOURCE_REPO` set to `old-org/large-repo`. It ran:
+Take a fresh mirror **before developer writes** and run [`scripts/verify-lean-repo.sh`](scripts/verify-lean-repo.sh). It reads the mirror and the original v1 or v2 manifest and writes to no remote. For the API-confirmed HTTPS clone URL ending in `.git`, [D4](OPERATOR-PLAYBOOK.md#d4-verify-a-fresh-mirror) uses:
 
 ```bash
 git clone --mirror "$TARGET_URL" "$VERIFY_MIRROR"
 bash "$SCRIPTS/verify-lean-repo.sh" --manifest "$MANIFEST" --repo "$VERIFY_MIRROR" \
   --source-commits "$RUN_DIR/source-original-commit-oids.txt" \
-  --lfs-url "$TARGET_URL" --archive-reference "$SOURCE_REPO" --report "$VERIFY_REPORT"
-```
-
-Output:
-
-```text
-PASS   object-format: sha1
-PASS   not-shallow: complete history present
-PASS   ref-set: refs/heads/26A refs/heads/main
-PASS   tree.main: d78e67e8519c86f268d8b308e102f0b1a61bc993
-PASS   tree.26A: 36212a9441f8922155a9a2ee7be012c15865ece4
-PASS   tree.base: 44f34abe3512aa747ec9ff24c1637cd9ae898a9d
-PASS   merge-base: e08b4db82a0fd742bb30a3c020b6c0b2a236d8d4
-PASS   single-root: e08b4db82a0fd742bb30a3c020b6c0b2a236d8d4
-PASS   commit-count: 3
-PASS   ancestry: diverged
-PASS   source-commits: manifest source commits are absent
-PASS   source-overlap: no target commit appears in 3 source commits
-PASS   blob-size: largest blob 126 bytes; 0 blob(s) above 50 MiB
-PASS   lfs-fetch: downloaded all referenced objects from file:///tmp/lean-rehearsal/target.git
-PASS   lfs-fsck.257c5be3043f4c6f92aa75b0e61c41f5aab17f62: pointers canonical and objects present
-PASS   lfs-fsck.b8006e9cf24fe36d612e5034631cb57f54b73820: pointers canonical and objects present
-PASS   lfs-fsck.e08b4db82a0fd742bb30a3c020b6c0b2a236d8d4: pointers canonical and objects present
-PASS   submodules.b8006e9cf24fe36d612e5034631cb57f54b73820: no gitlinks or .gitmodules
-PASS   submodules.257c5be3043f4c6f92aa75b0e61c41f5aab17f62: no gitlinks or .gitmodules
-PASS   archive-reference.old-org/large-repo: not found in branch tips
-RESULT=pass FAIL=0 REVIEW=0
+  --lfs-url "${TARGET_URL%/}/info/lfs" --archive-reference "$SOURCE_URL" --report "$VERIFY_REPORT"
 ```
 
 Exit codes and report:
 
 - `0` pass; `1` at least one `FAIL`; `3` no failure but at least one `REVIEW` item, each of which needs an owner disposition.
-- `2` usage error or unreadable input: a missing required argument, an unreadable manifest or `--source-commits` file, an existing report file, missing `jq`, a manifest whose schema is not `lean-baseline-manifest/v1`, a `--repo` that is not a Git repository, or an empty `--archive-reference`.
+- `2` usage error or unreadable input: for example a missing required argument, unreadable or unsupported manifest, unreadable `--source-commits` file, existing report, missing `jq`, invalid repository, or empty `--archive-reference`.
 - Any other code comes from an unexpected command failure, for example a malformed root `.lfsconfig`. The script then prints no `RESULT` line and writes no report.
 - `--report FILE` writes the results as JSON (schema `lean-verify-report/v1`).
 
@@ -692,29 +617,27 @@ Exit codes and report:
 |---|---|---|
 | `object-format`, `not-shallow` | Fail | The mirror uses the manifest's object format and has complete history. |
 | `ref-set` | Fail | The mirror's refs equal the manifest's `target_refs` exactly. |
-| `commit-present` | Fail | Each new commit in the manifest exists in the mirror. Printed only on failure. |
-| `tree.<base branch>`, `tree.<development branch>`, `tree.base` | Fail | Each tree equals its approved tree in the manifest. |
-| `merge-base`, `single-root`, `commit-count`, `ancestry` | Fail | The graph has the approved shape. |
+| `graph` | Fail | Every reachable synthetic commit matches the manifest, including tree and complete list of direct parents. Count, roots, aliases and graph shape follow from the exact graph and ref set. |
 | `source-commits`, `source-overlap` | Fail | No source commit is in the target. |
 | `blob-size` | Fail | No blob is larger than 100 MiB. |
 | `lfs-detect`, `lfs` | Fail | The script can tell whether the baseline uses LFS and has what it needs to check it. |
 | `lfs-fetch`, `lfs-fsck.<commit>` | Fail | Every LFS object downloads from `--lfs-url`, and `git lfs fsck` passes for every commit. |
-| `lfsconfig.<tip>` | Review | A committed root `.lfsconfig` sets no endpoint or fetch filter. |
-| `submodules.<tip>` | Review | The tip has no gitlinks and no submodule URLs. |
-| `archive-reference.<text>` | Review | The text appears in neither branch tip. |
+| `lfsconfig.<commit>` | Review | A root `.lfsconfig` in any reachable commit sets no risky endpoint or fetch filter. |
+| `submodules.<commit>` | Review | The retained snapshot has neither gitlinks nor submodule URLs, or the owner has reviewed its pinned modules. |
+| `archive-reference.<text>` | Review | The text appears in no retained snapshot, including non-tip merge bases. |
 
 - **Refs:** `ref-set` fails on any extra or missing branch, tag, note or `refs/replace/*` ref, and lists them.
-- **Graph:** when a manifest commit is missing, `commit-present` fails and the tree and graph checks are skipped. `merge-base` requires exactly one best merge base, equal to the new base commit; `single-root` requires one root; `commit-count` requires the manifest's count for the relation (1, 2 or 3); and `ancestry` requires the approved relation (equal, ancestor or diverged).
-- **Source commits:** `source-commits` checks that the manifest's source tips and source merge base are absent from the mirror's object store. `source-overlap` compares every target commit with the `--source-commits` file; without that file it is a `REVIEW` item.
+- **Graph:** compare the commits reachable from the manifest tips with the source-keyed nodes projected to synthetic `commit`, `tree` and synthetic parent IDs. A missing, extra or wrongly parented node fails. Check the actual parent lists, including empty ones, not a global single-root or single-merge-base condition.
+- **Source commits:** `source-commits` checks that every retained source node (tips and recursively retained bases) is absent from the mirror's object store. `source-overlap` compares every target commit with the `--source-commits` file; without that file it is a `REVIEW` item.
 - **Blob size:** the limit is 104,857,600 bytes, GitHub's 100 MiB file limit. The detail also counts blobs above 50 MiB, GitHub's warning size; rank them as in §6.2.
 - **LFS:** the script looks for `filter=lfs` in every `.gitattributes` file of every target commit, and `lfs-detect` fails if that search errors. With no match, `lfs` passes. With a match, `lfs` fails when `git-lfs` is missing, `--lfs-url` is missing or the temporary clone fails; otherwise `lfs-fetch` and one `lfs-fsck.<commit>` per commit report the result.
-- **`.lfsconfig`:** checked at the branch tips only, and only when a root `.lfsconfig` exists. These keys, matched case-insensitively, need review: `lfs.url`, `lfs.pushurl`, `lfs.fetchinclude`, `lfs.fetchexclude`, and a remote's `lfsurl` or `lfspushurl`. Other keys pass.
-- **Submodules:** each tip is checked for gitlinks and for `submodule.*.url` entries in `.gitmodules`; a `.gitmodules` without URLs passes. Relative URLs resolve against the new repository's URL. `--submodules-reviewed` records an approved review and turns the item into a pass.
-- **Archive reference:** a literal, case-sensitive `git grep` of the text files at both tips, listing up to 20 files per tip. Typical values are the archive's `OWNER/REPO`, or its host when hosts differ. A `git grep` error is a `FAIL` named `archive-reference`.
+- **`.lfsconfig`:** checked at all reachable commits when a root `.lfsconfig` exists. These keys, matched case-insensitively, need review: `lfs.url`, `lfs.pushurl`, `lfs.fetchinclude`, `lfs.fetchexclude`, and a remote's `lfsurl` or `lfspushurl`. Other keys pass.
+- **Submodules:** each retained snapshot is checked for gitlinks and `submodule.*.url` entries in `.gitmodules`, even if none of the mapped tips contains them. Relative URLs resolve against the new repository's URL. Pass `--submodules-reviewed` only after verifying the pinned commits and nested modules without archive credentials for every affected snapshot.
+- **Archive reference:** a literal, case-sensitive `git grep` of text files at every retained snapshot, listing up to 20 files per snapshot. Typical values are the canonical archive URL and, when the names differ, its `OWNER/REPO`. A `git grep` error is a `FAIL` named `archive-reference`. An internal-node-only hit still requires an owner disposition.
 
 Why the LFS checks are built this way:
 
-- `git lfs fsck` checks `HEAD` unless it is given a commit or a range, so a `HEAD`-only check would miss an object referenced only from the development branch or the common baseline. The script runs it once for every published commit.
+- `git lfs fsck` checks `HEAD` unless it is given a commit or range, so a `HEAD`-only check can miss objects found only on another branch or internal node. The script runs it for every published commit.
 - A committed `.lfsconfig` overrides the endpoint derived from the remote, so a fetch could succeed against the archive. The script sets `lfs.url` and `remote.origin.lfsurl` to `--lfs-url` in Git config, which takes precedence ([git-lfs-config](https://github.com/git-lfs/git-lfs/blob/main/docs/man/git-lfs-config.adoc)). It also clears the LFS fetch filters and uses an empty, isolated `lfs.storage` directory, so a shared cache cannot hide missing target objects.
 - All of this happens in a temporary clone that is removed on exit, and the mirror is left unchanged.
 
@@ -725,7 +648,7 @@ Pass the backup's `source-original-commit-oids.txt` (§6.1) to `--source-commits
 | Check | Pass when | If it fails |
 |---|---|---|
 | Approved content changes | Only approved content changes, none hidden as cleanup. | Rebuild from the approved source tree, or get approval for the change. |
-| Merge and diff behavior | Diffs use the expected base, and merges give the expected changes and conflicts. | Revisit the common tree and the content and workflow assumptions. |
+| Merge and diff behavior | Diffs and representative merges use the expected base set and give the expected changes and conflicts; unrelated lines remain unrelated. | Compare the approved parent lists and trees with the source, then review workflow assumptions. |
 | Largest blobs and size | Size drops materially under the same measurement method, and every remaining large blob is approved and current. | Find the source path or current baseline blob; revise the scope or content, or accept and document the size. |
 | Normal clone | Only the lean target remote and a compact history; no archive remote, archive configuration or old commit graph. | Remove the accidental configuration or refs and find how historical objects got in. |
 | Clone, fetch, pull and push | Every intended developer operation works under the target's access and rules. | Correct authentication, default branch, rules, permissions and remote configuration, then rerun. |
@@ -738,15 +661,53 @@ Pass the backup's `source-original-commit-oids.txt` (§6.1) to `--source-commits
 How to run each check:
 
 - **Approved content changes:** for each tree override in the manifest, review `git diff --stat <source-tree> <baseline-tree>` together with the owner approval.
-- **Merge and diff behavior:** in a fresh disposable clone, run `git diff "origin/$BASE_BRANCH...origin/$DEV_BRANCH"` and the reverse, then representative merges on throwaway branches.
+- **Merge and diff behavior:** exercise representative integration pairs as below, against the frozen plan. For one mapped target, test normal feature-branch development instead.
 - **Largest blobs and size:** run the §6.2 ranking, `git count-objects -vH` and `git-sizer` on the source backup and on the fresh target mirror.
 - **Normal clone:** clone the target into a clean directory with no source remote, then inspect `git remote -v`, `git count-objects -vH`, refs and logs.
 - **Clone, fetch, pull and push:** on a disposable target clone, test a fresh clone, fetch, pull, branch, and a push to a temporary permitted branch; delete that branch through the approved process.
 - **Build, tests and CI:** run a representative local build and tests. After enabling Actions, run the target's required workflows and deployment validation.
 - **Configuration parity:** run §9 and complete the §7 manual checklist.
 - **Historical investigation isolation:** follow §11 in a disposable clone, and check that `refs/replace/*` stay local and the target refs are unchanged.
-- **Detach archive:** resolve every `REVIEW` item from §10.1. Without archive credentials, clone, build, fetch LFS and run the tests on both branches. For each branch, in a fresh clone, run `git submodule sync --recursive` and `git submodule update --init --recursive`, then check `git submodule status --recursive` against the pinned gitlinks.
+- **Detach archive:** resolve every `REVIEW` item from §10.1. Without archive credentials, clone, build, fetch LFS and run the tests for every mapped branch. [E8](OPERATOR-PLAYBOOK.md#e8-complete-final-acceptance) checks each checkout and recursively initializes and lists its pinned submodules. Check the resulting commits against the approved gitlinks.
 - **Repository size:** measure before and after with the same tool and method, and keep the report with its caveats about server-side storage the client cannot see.
+
+For a selected pair, set `CLONE` to a clean disposable E8 clone and `LEFT`/`RIGHT` to the approved target names. Inspect the base **set** before attempting any merge:
+
+```bash
+left="refs/remotes/origin/${LEFT:?set left target}"
+right="refs/remotes/origin/${RIGHT:?set right target}"
+git -C "$CLONE" show-ref --verify "$left"
+git -C "$CLONE" show-ref --verify "$right"
+if bases=$(git -C "$CLONE" merge-base --all "$left" "$right"); then
+  while IFS= read -r base; do
+    printf 'best base: %s\n' "$base"
+    git -C "$CLONE" diff --stat "$base" "$left" --
+    git -C "$CLONE" diff --stat "$base" "$right" --
+  done <<< "$bases"
+else
+  rc=$?; [[ $rc == 1 && -z $bases ]] || exit "$rc"
+  printf 'No common ancestor; compare with the approved plan. Do not merge.\n'
+fi
+```
+
+Compare these IDs with the synthetic counterparts of the source pair's best bases. For aliases expect equal tips; for an ancestor pair expect that ancestor; for unrelated roots expect exit `1` with empty output. A bridge does not change the result for its unrelated parents. For one best base, test both directions of three-dot diff. For multiple best bases, inspect each explicit base-to-tip diff rather than relying on a three-dot diff to choose one. For related lines that owners actually merge, test the normal merge strategy locally on a throwaway branch and inspect its changes and conflicts. Never push this test or add `--allow-unrelated-histories` to satisfy it.
+
+For example, after checking the base set above, in a clean disposable E8 clone with a configured test identity, simulate a related pair locally. A detached checkout makes accidental changes to named branches less likely. Capture conflicts rather than treating a failed merge as a pass:
+
+```bash
+[[ -n "$bases" && -z $(git -C "$CLONE" status --porcelain) ]]
+git -C "$CLONE" checkout --detach "$left"
+if git -C "$CLONE" merge --no-ff --no-commit "$right"; then
+  git -C "$CLONE" diff --cached --stat
+else
+  rc=$?
+  conflicts=$(git -C "$CLONE" diff --name-only --diff-filter=U)
+  [[ $rc == 1 && -n "$conflicts" ]] || exit "$rc"
+  printf 'Resolve against the expected conflict set:\n%s\n' "$conflicts"
+fi
+# Inspect/journal the changes or conflicts before discarding this local simulation.
+if git -C "$CLONE" rev-parse --verify -q MERGE_HEAD >/dev/null; then git -C "$CLONE" merge --abort; fi
+```
 
 These checks see only published, ref-reachable content. GitHub can keep service-managed refs or unreachable storage outside that view, so they cannot show that every internal object has been purged.
 
@@ -754,9 +715,11 @@ These checks see only published, ref-reachable content. GitHub can keep service-
 
 Historical investigation is optional and happens only in a disposable local clone. Give the investigator dedicated read-only credentials for both repositories, and never add the archive remote to a production runner or deployment clone. The push URLs and pre-push hook below catch mistakes, but anyone who can edit local configuration or skip hooks can get around them; read-only credentials are the real permission boundary.
 
-In the commands, `LEAN_URL` is the target repository, `ARCHIVE_URL` the archived source, and `BASE_BRANCH` and `BASE_REF` the playbook's base branch and its source ref.
+In the commands, `LEAN_URL` is the target, `ARCHIVE_URL` the archived source, and `BRANCHES_FILE` and `MANIFEST` are absolute paths to the run's approved evidence. Choose a mapped name (the example uses the default):
 
 ```bash
+TARGET_BRANCH=$(jq -er '.default' "$BRANCHES_FILE")
+SOURCE_REF=$(jq -er --arg b "$TARGET_BRANCH" '.mappings[] | select(.target==$b) | .source_ref' "$BRANCHES_FILE")
 git clone "$LEAN_URL" lean-investigation
 cd lean-investigation
 git config --local push.default nothing
@@ -784,16 +747,19 @@ git fetch --no-tags archive \
 - **Credentials:** configure Git's credential helper to return only read-only credentials for these repositories. An archive on another host needs its own read-only credential.
 - **Push guards:** the `disabled://` push URLs make pushes to either remote fail, and the hook stops a push to any URL. The hooks path is set to the clone's own `.git/hooks`, which overrides a global `core.hooksPath` for this clone without writing into the shared directory.
 - **Archive objects:** fetching into `refs/archive/*` copies archive objects into this clone. To inspect a commit that no branch or tag reaches, fetch only that approved ref, if the host serves it.
-- **Git LFS:** LFS downloads from the current branch's remote, `origin`, which is the lean repository and holds no historical LFS objects ([`remote.lfsdefault`](https://github.com/git-lfs/git-lfs/blob/main/docs/man/git-lfs-config.adoc)). Before checking out archive content that uses LFS, fetch its objects from the archive, for example `git lfs fetch archive "refs/archive/${BASE_REF#refs/}"` for the base source branch.
+- **Git LFS:** the lean remote holds only baseline LFS objects ([`remote.lfsdefault`](https://github.com/git-lfs/git-lfs/blob/main/docs/man/git-lfs-config.adoc)). Before checking out older content that uses LFS, fetch its objects from the reviewed archive endpoint, for example `git lfs fetch archive "refs/archive/${SOURCE_REF#refs/}"`.
 
 To read old history from the lean graph, map a new baseline commit to its documented source commit. Do this only when the two trees are known to match:
 
 ```bash
-NEW_BASELINE=<new-baseline-commit>
-OLD_SOURCE=<old-source-commit>
+NEW_BASELINE=$(jq -er --arg b "$TARGET_BRANCH" '.target_refs["refs/heads/" + $b]' "$MANIFEST")
+OLD_SOURCE=$(jq -er --arg b "$TARGET_BRANCH" '
+  if .schema == "lean-baseline-manifest/v2" then .branches[] | select(.target==$b) | .source_commit
+  else (.source.main,.source.maintenance) | select(.branch==$b) | .commit end' "$MANIFEST")
+[[ $(git rev-parse "$NEW_BASELINE^{tree}") == "$(git rev-parse "$OLD_SOURCE^{tree}")" ]]
 git replace "$NEW_BASELINE" "$OLD_SOURCE"
-git log --graph --oneline "refs/remotes/origin/$BASE_BRANCH"
-git blame <path>
+(unset GIT_NO_REPLACE_OBJECTS; git log --graph --oneline "refs/remotes/origin/$TARGET_BRANCH")
+(unset GIT_NO_REPLACE_OBJECTS; git blame "$NEW_BASELINE" -- "${FILE_TO_BLAME:?set path in snapshot}")
 ```
 
 The mapping is a local viewing aid for one commit; it does not map every rewritten commit, archive anything or merge histories. Git uses replacements in every command except those that traverse reachability (prune, pack transfer and fsck) ([`git replace`](https://git-scm.com/docs/git-replace)), so `git log`, `git blame` and `git rev-list` show the archive history. Set `GIT_NO_REPLACE_OBJECTS=1` to see the lean graph.
@@ -842,8 +808,8 @@ Push rulesets block pushes to a private or internal repository and its whole for
 ## 13. Risks and limitations
 
 - **Rewritten identity:** target commit IDs, signatures, tags and ancestry differ from the source. References to old commit IDs point to the archive.
-- **Synthetic ancestry:** the common ancestor is a constructed integration baseline, and the new branch commits do not descend from old source commits. Validate merge behavior, release tooling and any automation that reads commit age or ancestry.
-- **Current trees:** blobs in either selected tip or the common baseline stay unless those snapshots change. Removing old refs cannot remove an object that a required tree uses.
+- **Synthetic ancestry:** every parent is synthetic, and there is no invented common ancestor. Validate intended merges and release tooling, especially assumptions about commit age, first-parent history or a single best base.
+- **Retained trees:** blobs in any tip or internal baseline tree stay unless that snapshot changes. Removing old refs cannot remove an object that a required tree uses.
 - **Platform refs:** ordinary Git cannot fully control GitHub's service-managed refs or server-side object collection. Use a fresh target and report only what you can verify.
 - **Secrets:** the API lists secret names but cannot read or check their values. Owners re-enter and test them; never export values.
 - **Configuration API gaps:** some settings depend on plan, host, organization or enterprise, and some are hidden from the API identity. Treat missing API data as unknown.
@@ -851,7 +817,7 @@ Push rulesets block pushes to a private or internal repository and its whole for
 - **Host differences:** GitHub.com, GHE.com and GHES differ. Confirm the API endpoint and version, permission model, ruleset support, security features and object format with the target platform owner.
 - **Cross-host migration:** across enterprises or GHE.com subdomains, user accounts, teams, GitHub Apps, runners and the OIDC issuer all differ. Map each one; nothing carries over by name.
 - **History-dependent tooling:** tools that read tags or long history, such as `git describe` versioning, changelog generators, blame-based ownership reports and release automation, see only the new baseline. Seed the tags they need or change the tooling before cutover.
-- **Non-transactional publication:** `git push --atomic` makes the two branch updates all-or-nothing, but the LFS upload before it and the API configuration after it are separate steps. A failure between them leaves partial state; before cutover, recover by deleting and recreating the target.
+- **Non-transactional publication:** `git push --atomic` makes the mapped head creations all-or-nothing, but the LFS upload before it and the API configuration after it are separate steps. A failure between them can leave partial state; reconcile live refs and follow the approved recovery path, never delete automatically.
 - **Auto-created environments:** if Actions runs on the target before §8 completes, a workflow that references a missing environment can create it without protection rules, and `recreate-config.sh` then preserves that unprotected environment. Keep Actions disabled until parity passes (§6.6).
 - **Developer clones:** old clones can reintroduce history by pushing old refs or merging archived branches. Announce a fresh-clone cutover, protect target refs and watch the first pushes.
 - **Cutover drift:** commits made between baseline approval and cutover make the snapshots stale. Freeze or recapture the exact refs, then rebuild and retest.
@@ -870,9 +836,9 @@ Push rulesets block pushes to a private or internal repository and its whole for
 
 ### Rollback
 
-**Before cutover**, while no one works in the target, delete the target, recreate it empty with Actions disabled, and start again from §6.6, or from §6.5 if the baseline must change. The new target needs a new publication approval. Force-pushing cannot remove objects that were already published; the clean way to remove them is to delete and recreate the repository.
+**Before cutover**, freeze and preserve the target (X2–X4). If the owners request a clean restart and separately approve deletion/recreation of that exact target (X9–X10), recreate it empty with Actions disabled and start again from §6.6, or from C4 if the baseline must change. The new target needs a new publication approval. Force-pushing cannot remove objects already published.
 
-**After cutover and before source archival**, capture a target mirror and its configuration evidence first. Then stop target writes, announce the decision, point developer and automation remotes back to the still-active source, and reconcile target-only commits with their owners. Never force-push target work into the old source.
+**After cutover and before source archival**, obtain rollback approval, stop target writes, then capture and verify a target mirror with its LFS payloads and configuration evidence. Announce the decision, restore developer and automation routing to the source, and reconcile target-only commits with their owners. Never force-push target work into the old source.
 
 **After source archival**, an authorized owner unarchives the source if policy allows, restores integrations and branch controls, and reconciles post-cutover changes. Target commit IDs differ from source IDs because the baseline was rewritten, so port changes with reviewed patches or cherry-picks and record the mapping. Keep both repositories until reconciliation and final approval are complete.
 
@@ -882,9 +848,9 @@ Playbook steps [X1 to X11](OPERATOR-PLAYBOOK.md#roll-back-a-migration) carry out
 
 ### Rollback rehearsal
 
-Rehearse the rollback during §6.9, on the rehearsal repositories, with playbook step [E12](OPERATOR-PLAYBOOK.md#e12-rehearse-the-rollback-only-in-rehearsal-mode). The rehearsal first pushes a distinct target-only commit to each target branch, as developers would after cutover. It then runs the rollback for the case it reached: it blocks target writes, preserves the target, switches a test clone and a test CI job back to the source, and ports each target-only change to its source ref with reviewed patches or cherry-picks. The manifest maps each branch to its ref (`source.main.branch` to `source.main.ref`, `source.maintenance.branch` to `source.maintenance.ref`), and the owner names the destination when a frozen ref is not a writable branch. Synthetic history stays out of the source.
+Rehearse the rollback during §6.9, on the rehearsal repositories, with [E12](OPERATOR-PLAYBOOK.md#e12-rehearse-the-rollback-only-in-rehearsal-mode). Push distinct target-only work to each mapped name, including aliases. Run the approved rollback for that case: block writes, preserve the target, route a test clone and CI job back to the source, then port changes by reviewed patch or cherry-pick. [X7](OPERATOR-PLAYBOOK.md#x7-port-the-target-only-changes-only-after-cutover) uses the recorded normalized `{target,source_ref}` mapping and excludes all baseline tip IDs from `target_refs` via stdin, for v1 or v2 manifests. A commit reachable under several names may need only one port; trace each required destination. For a tag source, obtain a writable destination branch from its owner. Account separately for new refs and changed configuration. Never merge synthetic history into the source.
 
-The rehearsal passes when both source branches contain their ported changes and build and deploy with the original configuration and credentials, and when the rehearsal target can be deleted, recreated and published again. The porting moved the rehearsal source, and `publish-baseline.sh` stops on drift, so the new publication needs a new manifest from the current source tips and a fresh `verify-lean-repo.sh` run. The duration of each step goes into the rollback artifact set, which production planning uses for the rollback window.
+The rehearsal passes when all approved source destinations contain the ported changes and build and deploy with the original configuration and credentials, and when the rehearsal target can be deleted under X9 approval, recreated and published again. After porting, open a fresh rehearsal run for the current source refs, build a newly approved manifest and verify the result in a fresh mirror. Record each step's duration for production rollback planning.
 
 ## 15. Acceptance checklist
 
@@ -892,28 +858,46 @@ The rehearsal passes when both source branches contain their ported changes and 
 
 Agree the size metric and threshold after source inventory and selected-tree review, but before baseline construction. A target-size gate must measure the retained baseline, not just repeat GitHub's source `size` metadata or count repository files.
 
-For the primary comparison, use **unique reachable Git object bytes**, measured by `git rev-list --objects --all --disk-usage` on a full mirror. This metric is available for the source before construction and for the published target from a fresh mirror; it excludes Git LFS payloads. Before construction, B10 measures the selected source commits with `git rev-list --objects --disk-usage --no-walk <base-tip> <development-tip> <merge-base>`, which walks those snapshots without retaining their old commit ancestry. Compare those measured bytes against the whole-source result from B7, and use the fresh target result at E8 as the final check. `rank-blobs.sh` and `git ls-tree -r --long` explain which retained files contribute. If clone/storage performance is also a requirement, record `git count-objects -vH` `size-pack` as a separate operational metric; packed bytes are not identical to the logical object-byte total.
+For the primary comparison, use **unique reachable Git object bytes on disk**, measured by `git rev-list --objects --all --disk-usage` on a full mirror. Use the same command on the B7 backup and the fresh D4 target mirror at E8; it excludes LFS payloads and depends on object packing. Before construction, B10 streams distinct `.nodes[].tree` IDs from the final draft into `git rev-list --objects --disk-usage --stdin`. This estimates the combined retained content (including overrides and internal nodes) without source commits or their ancestors. It is not the final mirror measurement or the empty-target push-pack estimate. `rank-blobs.sh` and `git ls-tree -r --long` identify retained files. Record `git count-objects -vH` `size-pack` separately if clone/storage performance also matters.
 
 Record LFS separately. Compare the unique LFS payloads required by the approved target trees with the source inventory, verify every referenced payload is fetchable from the target, and apply the destination's storage/quota policy. Do not count Git LFS payload bytes as Git object bytes. If checkout size or build storage is operationally important, set a separate checkout/workspace limit using a clean clone and include the approved LFS downloads; do not combine it with the Git-object metric.
 
 Choose the threshold from the inspected content and a real operating constraint:
 
-1. Measure the complete source mirror and inspect the two approved source trees, their common base, largest blobs, and LFS payloads (B7–B10). Identify the exact content the lean repository must retain for builds and releases.
+1. Measure the complete source mirror and inspect all retained trees, largest blobs and LFS payloads, including those absent from every tip (B7–B10). Identify the exact content needed for builds, merges and releases.
 2. Select either an absolute maximum in bytes or an explicit percentage of the source's measured unique reachable object bytes. For an absolute limit, include only owner-approved growth headroom and the capacity available to clones and runners. For a percentage, compare source and target using that same object-byte metric; do not use GitHub's rounded `size` field as the denominator.
 3. Keep the publisher's hard push-pack check separate: `max_push_bytes` defaults to 2,000,000,000 bytes and must not be raised above the host limit. A passing push limit does not prove a size-reduction goal. GitHub also rejects individual Git blobs above 100 MiB and warns above 50 MiB; review those independently and handle LFS outside the Git-pack threshold.
 4. Approve both the metric and its numeric or percentage threshold before C2. At D1, compare the pack estimate and retained-object inventory with that approval. At E8, measure the fresh target mirror and judge the exact agreed metric. If it misses, stop: do not delete data or change the threshold after seeing the result without the responsible owner's documented approval and a new construction/publication review.
 
 There is no universal safe percentage. For example, “target unique reachable object bytes ≤ 20% of source unique reachable object bytes” is meaningful only if the owner agrees that the selected trees preserve the necessary product content and the resulting absolute target size fits storage and push constraints. If the measured selected trees exceed the proposed limit, revise the content with an approved tree override or approve a justified new threshold before construction; never silently relax it. GitHub's repository `size` metadata is in KiB and is only an intake estimate, not the acceptance measurement.
 
+For an approved reachable-byte ceiling, the final line of each B7/E8 size report is the bare `rev-list --disk-usage` number. Set `SOURCE_SIZE_REPORT` and `TARGET_SIZE_REPORT` to those exact report paths. Set `LIMIT_KIND` to `bytes` or `percent` and `LIMIT` to the corresponding **C1-approved numeric value**, not a new threshold. This comparison fails closed and leaves the measured values and verdict as evidence. For a different approved metric, use that metric's agreed measuring procedure instead; never execute free-form threshold text as shell code.
+
+```bash
+size_report="$RUN_DIR/reports/size-acceptance-$ATTEMPT.json"
+[[ ! -e "$size_report" ]]
+src_bytes=$(tail -n 1 "${SOURCE_SIZE_REPORT:?set to B7 report}")
+dst_bytes=$(tail -n 1 "${TARGET_SIZE_REPORT:?set to E8 report}")
+jq -n --argjson src "$src_bytes" --argjson dst "$dst_bytes" \
+  --arg kind "${LIMIT_KIND:?use approved units}" --argjson limit "${LIMIT:?use approved number}" '
+  if all([$src,$dst,$limit][]; type == "number") and $src > 0 and $dst > 0 and $limit > 0 then
+    {source_bytes:$src,target_bytes:$dst,unit:$kind,limit:$limit,
+     pass:(if $kind=="bytes" then $dst <= $limit
+           elif $kind=="percent" then 100*$dst <= $limit*$src
+           else error("unknown units") end)}
+  else error("expected positive measurements and limit") end' > "$size_report"
+jq -e '.pass == true' "$size_report" >/dev/null
+```
+
 Archive the source only when every applicable item is checked and its evidence attached. The advisory backup treatment for an unarchived source does not apply to archival:
 
 - [ ] The full source mirror and every LFS object needed for archival recovery are backed up, stored separately and verified readable. Limits on backing up GitHub metadata and configuration are documented.
-- [ ] Owners approved both source refs and their target names, the exact baseline commit and tree IDs, the single common-base decision, the target content and the consequences of rewritten history.
+- [ ] Owners approved every source ref and target name, the explicit default, frozen commit IDs, parent lists and source/approved tree IDs, including each override and the consequences of rewritten history. The immutable plan and C1 approval identify the exact build.
 - [ ] The local test suite (§17) passed on the operator machine with no skipped tests, and the full procedure, including rollback, was rehearsed on the real source and target hosts (§6.9, §14).
 - [ ] The pre-publication gates (§6.6) are recorded: target created empty, not archived, Actions disabled, inherited rules reviewed, push and file limits, LFS endpoint, and organization apps and webhooks.
-- [ ] Both target trees match the approved baselines, and the target commits and synthetic common ancestor match the manifest.
-- [ ] `verify-lean-repo.sh` on a fresh target mirror reports `RESULT=pass`, or every `REVIEW` item has an owner-approved disposition, and its JSON report is attached. It covers the ref set, trees, merge base, ancestry, source-commit absence, blob sizes and Git LFS objects for every published commit.
-- [ ] In a fresh clone, three-dot diffs and representative merges between the two approved branches behave as expected.
+- [ ] Every target head matches its manifest OID. All reachable synthetic nodes have their approved trees and direct parents, including all roots; internal nodes are not published as separate refs.
+- [ ] A fresh target mirror's `verify-lean-repo.sh` JSON report is attached: no hard failures and each `REVIEW` item resolved with evidence. Checks cover exact refs, graph, source-commit absence, blob sizes and Git LFS objects for every published commit; a review exit alone is not a pass.
+- [ ] The actual default matches the approved mapping. Each name has the intended effective policies; clean checkouts, release tools and branch workflows work for every mapped name. Expected best-base sets, representative diffs and merges were exercised as appropriate (§10.2), without imposing ancestry between unrelated lines.
 - [ ] Only approved branches, tags and refs exist; no source mirror refs, stray pull request refs or `refs/replace/*` were pushed.
 - [ ] Reachable-object and largest-blob analysis shows no unapproved historical objects, and the size reduction meets the threshold approved in advance.
 - [ ] Clone, fetch, pull, push and branch workflows work without archive access, and build, test, required CI and deployment smoke tests pass.
@@ -968,19 +952,19 @@ Git and GitHub documentation define tool and platform behavior. The branch topol
 
 ## 17. Scripts and tests
 
-The automation is in [`scripts/`](scripts/) and its regression tests are in [`tests/`](tests/). The six migration shell scripts accept `--help`, run on Bash 3.2 or later, and need Git, Python 3.8 or later, `jq` 1.6 or later, `git-lfs` when LFS is used, and `gh` for GitHub API calls. They share [`runtime.sh`](scripts/runtime.sh) and [`runtime.py`](scripts/runtime.py); [`check-runtime.sh`](scripts/check-runtime.sh) checks the selected tools and private temporary-directory support. The Git scripts address their input repository with `--git-dir`. The [playbook](OPERATOR-PLAYBOOK.md) also uses [`check-inputs.jq`](scripts/check-inputs.jq) to list missing or invalid inputs, [`branch-inputs.jq`](scripts/branch-inputs.jq) to read v1 or v2 branch inputs and [`journal.py`](scripts/journal.py) to append non-secret run events.
+The automation is in [`scripts/`](scripts/) and its regression tests are in [`tests/`](tests/). The six migration shell scripts accept `--help`, run on Bash 3.2 or later, and need Git, Python 3.8 or later, `jq` 1.6 or later, `git-lfs` when LFS is used, and `gh` for GitHub API calls. They share [`runtime.sh`](scripts/runtime.sh) and [`runtime.py`](scripts/runtime.py); [`check-runtime.sh`](scripts/check-runtime.sh) checks the selected tools and private temporary-directory support. The [playbook](OPERATOR-PLAYBOOK.md) uses [`check-inputs.jq`](scripts/check-inputs.jq) for intake, [`branch-inputs.jq`](scripts/branch-inputs.jq) to normalize v1/v2/v3 mapping inputs and [`journal.py`](scripts/journal.py) to append non-secret run events.
 
 | Script | Stage | Writes | Exit codes |
 |---|---|---|---|
 | [`rank-blobs.sh`](scripts/rank-blobs.sh) | §6.2, §6.4 | Temporary files under `${TMPDIR:-/tmp}`, removed on exit. | `0` success; `2` usage. |
 | [`build-baseline.sh`](scripts/build-baseline.sh) | §6.3 `inspect`, §6.5 `build` | `build` only: new commits and construction refs (default `refs/migration/*`) in the construction mirror, and the manifest. | `0` success; `1` stop condition or validation failure; `2` usage. |
-| [`publish-baseline.sh`](scripts/publish-baseline.sh) | §6.6, §6.7 | Temporary files, removed on exit. With `--apply` only: LFS objects and the two branches on the target. | `0` preflight passed, and with `--apply` the push was verified; `1` failure; `2` usage. |
+| [`publish-baseline.sh`](scripts/publish-baseline.sh) | §6.6, §6.7 | Temporary files, removed on exit. With `--apply` only: reachable LFS objects and the mapped heads on the target. | `0` preflight passed, and with `--apply` the push was verified; `1` failure; `2` usage. |
 | [`verify-lean-repo.sh`](scripts/verify-lean-repo.sh) | §10.1 | Optional report file; a temporary directory and at most one temporary clone, removed on exit. | `0` pass; `1` failure; `2` usage or unreadable input; `3` review needed. |
 | [`recreate-config.sh`](scripts/recreate-config.sh) | §6.8, §8 | With `--apply` only: target settings, topics, variables and new environments. | `0` dry run or successful apply; `1` API or runtime failure, refused target, confirmation mismatch or blocked plan; `2` usage or prerequisites. |
 | [`validate-config-parity.sh`](scripts/validate-config-parity.sh) | §9 | The report file, overwritten on each run. | `0` parity with evidence; `1` difference, unresolved unknown, or missing or pending manual category; `2` usage, invalid exceptions, same repository, or core API or runtime failure. |
 
 - **Uncaught failures:** the scripts run with `set -Eeuo pipefail`. In `rank-blobs.sh`, `build-baseline.sh`, `publish-baseline.sh` and `verify-lean-repo.sh`, a command failure the script does not handle exits with that command's code (§10.1 describes the verifier's output in that case). The two configuration scripts map such failures to `1` (`recreate-config.sh`) and `2` (`validate-config-parity.sh`).
-- **Partial build:** a `build` failure after the first `git commit-tree` can leave unreferenced objects in the construction mirror. The construction refs are created before the manifest, so a failed manifest write leaves those refs and can leave `<manifest>.tmp.<pid>`; remove them with [playbook step C4](OPERATOR-PLAYBOOK.md#c4-rebuild-only-if-the-owners-approve-a-new-baseline) before rebuilding.
+- **Partial build:** a failure after the first `git commit-tree` can leave unreferenced objects. Check both manifest and refs; preserve the evidence and use [C4](OPERATOR-PLAYBOOK.md#c4-rebuild-only-if-the-owners-approve-a-new-baseline) rather than deleting refs or overwriting a manifest.
 
 Run the tests from the repository root with Python 3 (standard library only), Git and `jq`:
 
@@ -997,14 +981,15 @@ The [CI workflow](../.github/workflows/migration-tests.yml) runs the same suite 
 What each test class covers:
 
 - **`RankBlobsTests`:** paths with spaces, including a leading space, print intact, and `--limit` is honored.
-- **`BuildBaselineTests`:** equal, ancestor and diverged tips produce 1, 2 and 3 commits; criss-cross histories and unrelated tips stop without creating refs. Missing, conflicting, empty, identical or nested branch names exit `2` in both `inspect` and `build` without creating refs. Drift, existing construction refs and an existing manifest stop the build, and a shallow repository stops `inspect`. A replacement ref does not change the built tree, tree overrides are recorded, and SSH-signed commits verify.
-- **`PublishTests`:** a dry run pushes nothing; `--apply` publishes exactly the manifest refs, and a second apply fails because the target is no longer empty. When a server hook rejects `26A`, `main` is not published either. Failed target listings never count as empty or verified, and create-only leases preserve a branch created concurrently. The pack limit and source drift stop the push, and a committed `.lfsconfig` endpoint needs `--lfsconfig-reviewed`.
+- **`BranchGraphTests`:** graph-mode inspection, approved tree cleanup and drift, aliases, recursive criss-cross bases, separate roots and a bridging merge. Exercises publish and verify, including a non-default rule, atomic rejection, parent tampering and LFS content retained only at an internal base.
+- **`BuildBaselineTests`:** the legacy two-tip flags retain their v1 contract, including equal, ancestor and diverged relations and refusal of criss-cross/unrelated tips. Covers name errors, drift, existing refs/manifest, shallow sources, replacements, tree overrides and signing.
+- **`PublishTests`:** a dry run pushes nothing; `--apply` publishes exactly the manifest refs, and a second apply fails because the target is no longer empty. When a server hook rejects a branch, no other branch is published. Failed target listings never count as empty or verified, and create-only leases preserve a branch created concurrently. The pack limit and source drift stop the push, and a committed `.lfsconfig` endpoint needs `--lfsconfig-reviewed`.
 - **`PublishApiTests`:** enabled Actions, `required_signatures` with unsigned commits, and unreviewed branch rules each stop the push, and every API call goes to the target host. Mismatched hosts or repositories and Git URL rewrites stop publication. Canonical HTTPS and GHE.com SSH URLs work, and `--no-api-checks` cannot publish to a hosted target. With mapped branch names (`BASE` and `dev/next`), a branch rule blocks publication until it is reviewed, and then publish and verify succeed.
 - **`VerifyTests`:** a correct target passes and writes a JSON report; without `--source-commits` the result is review (exit `3`); an extra tag and a leaked source commit fail. A relative submodule URL and an archive reference are review items, and `--submodules-reviewed` clears the submodule item.
-- **`LfsTests`:** publication uploads LFS objects to the target endpoint, including objects found only in the common base and those of a development branch named `dev/BASE`. A missing target object fails, even with a populated shared cache. A non-pointer file on `26A` fails that commit's `lfs-fsck` check, and a committed `.lfsconfig` cannot redirect verification.
+- **`LfsTests`:** publication uploads LFS objects to the target endpoint, including objects found only in a common base or a nested branch name. A missing target object fails, even with a populated shared cache. A non-pointer file fails that commit's `lfs-fsck` check, and a committed `.lfsconfig` cannot redirect verification.
 - **`RecreateConfigTests`:** a case-variant or newly appeared target environment is never written; failed or malformed environment lookups abort; a `null` description clears the target value. Required reviewers, custom protection rules, an unreadable or inconsistent custom-rules response, and a non-ASCII name each block `--apply` with no writes. Cross-host creation copies typed patterns and environment variables, never logs values, and pages variables with `per_page=30`. Dry runs write nothing, and an archived target and the same repository are refused.
 - **`ParityTests`:** matching configuration passes; an unreadable field does not hide an environment difference; variable values never appear in output or report. The exceptions schema is enforced: a string-only format exits `2`, and missing or pending categories fail. Unknown evidence and unused exceptions are reported.
-- **`RunContractTests`** ([`test_run_contract.py`](tests/test_run_contract.py)): v1 and v2 inputs resolve to the same branch mapping through `branch-inputs.jq`, and invalid v2 inputs fail. `check-inputs.jq` lists every blank field of the input template, accepts complete v1 and v2 inputs, and rejects invalid values such as a host with a scheme, the source repository as target, or production without rehearsal evidence. `journal.py` keeps earlier entries across an operator handoff, rejects an invalid event without changing the journal, and fails when it cannot append.
+- **`RunContractTests`** ([`test_run_contract.py`](tests/test_run_contract.py)): intake and branch normalization, including v3 mappings and recorded pair inputs. The input checker reports incomplete fields and rejects invalid inputs such as a host with a scheme, the source repository as target, or production without rehearsal evidence. `journal.py` preserves earlier entries across handoff and reports invalid events and append failures.
 
 The mock implements only the endpoints and fields the scripts use, in GitHub's documented shapes. It cannot show real permission errors, ruleset enforcement, API version differences, rate limits or LFS server behavior, so rehearse on the real source and target hosts (§6.9) before production.
 

@@ -71,6 +71,7 @@ def check_private_directory(path):
 
 def check_windows_refs(refs):
     seen = set()
+    directories = {}
     reserved = re.compile(r"^(CON|PRN|AUX|NUL|COM[1-9]|LPT[1-9])(?:\.|$)", re.IGNORECASE)
     for ref in refs:
         for component in ref.split("/"):
@@ -81,6 +82,11 @@ def check_windows_refs(refs):
         if folded in seen:
             raise ValueError(f"case-insensitive ref collision on Windows: {ref}")
         seen.add(folded)
+        parts = ref.split("/")
+        for i in range(1, len(parts)):
+            directory = "/".join(parts[:i])
+            if directories.setdefault(directory.casefold(), directory) != directory:
+                raise ValueError(f"inconsistent ref directory spelling on Windows: {directory}")
     for ref in seen:
         parts = ref.split("/")
         if any("/".join(parts[:i]) in seen for i in range(1, len(parts))):

@@ -16,10 +16,29 @@ def matches($pattern; $problem): text // (if test($pattern) then empty else $pro
 def enum($values): if one_of($values) then empty else "expected one of: \($values | join(", "))" end;
 def boolean: if type == "boolean" then empty else "expected true or false" end;
 def full_ref: if . == null or . == "" or (type == "string" and startswith("refs/")) then optional_text
-  else "expected blank or a full ref such as refs/heads/main" end;
+  else "expected blank or a full ref such as refs/heads/integration" end;
 def check($field; problems): at($field) | problems | "\($field): \(.)";
 def filled($field): at($field) | type == "string" and test("\\S");
 def same($a; $b): filled($a) and filled($b) and (at($a) | ascii_downcase) == (at($b) | ascii_downcase);
+def graph_branches:
+  check("branches.default"; branch),
+  (at("branches.mappings")
+   | if type != "array" or length == 0 then "branches.mappings: expected at least one branch mapping"
+     else . as $m
+       | (to_entries[] | .key as $i | .value
+          | if type != "object" then "branches.mappings[\($i)]: expected an object"
+            else (.target | branch | "branches.mappings[\($i)].target: \(.)"),
+                 (.source_ref | full_ref | "branches.mappings[\($i)].source_ref: \(.)") end),
+         ([$m[] | objects | .target | strings | select(length > 0)] as $names
+          | ($names | unique[]) as $n
+          | if ([$names[] | select(. == $n)] | length) > 1 then "branches.mappings: duplicate target \($n)"
+            elif any($names[]; startswith($n + "/")) then "branches.mappings: target \($n) is a directory prefix"
+            else empty end)
+     end),
+  (at("branches.default") as $d
+   | if filled("branches.default") and (at("branches.mappings") | type == "array") and
+        (any(.branches.mappings[] | objects; .target == $d) | not)
+     then "branches.default: must be a selected target" else empty end);
 
 if type != "object" then "inputs: expected a JSON object\n" | halt_error(1) else . end
 | . as $root
@@ -28,8 +47,8 @@ if type != "object" then "inputs: expected a JSON object\n" | halt_error(1) else
    else ["base", "development", "source_base_ref", "source_development_ref"] end
    | map("branches." + .)) as [$base, $development, $base_ref, $development_ref]
 | [
-    (if .schema | one_of(["clean-cut-migration-inputs/v1", "clean-cut-migration-inputs/v2"]) then empty
-     else "schema: expected clean-cut-migration-inputs/v2" end),
+    (if .schema | one_of(["clean-cut-migration-inputs/v1", "clean-cut-migration-inputs/v2", "clean-cut-migration-inputs/v3"]) then empty
+     else "schema: expected clean-cut-migration-inputs/v3" end),
     check("mode"; enum(["rehearsal", "production"])),
     (("source", "target") as $side
      | check("\($side).host"; matches("^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)*$";
@@ -39,6 +58,7 @@ if type != "object" then "inputs: expected a JSON object\n" | halt_error(1) else
      then "target.repository: must not be the source repository" else empty end),
     check("target.create_if_missing"; boolean),
     check("target.visibility"; enum(["private", "internal", "public"])),
+    (if .schema == "clean-cut-migration-inputs/v3" then graph_branches else
     check($base; branch),
     check($development; branch),
     (at($base) as $b | at($development) as $d
@@ -48,7 +68,7 @@ if type != "object" then "inputs: expected a JSON object\n" | halt_error(1) else
        then "\($development): neither branch may be a directory prefix of the other"
        else empty end),
     check($base_ref; full_ref),
-    check($development_ref; full_ref),
+    check($development_ref; full_ref) end),
     (("source", "target") as $side
      | check("api_versions.\($side)"; matches("^[0-9]{4}-[0-9]{2}-[0-9]{2}$"; "expected a date such as 2026-03-10"))),
     check("operator"; text),

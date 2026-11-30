@@ -1,11 +1,22 @@
 #!/usr/bin/env bash
-# Inspect two source branch tips and build the minimal synthetic baseline graph.
+# Inspect selected source refs and build their synthetic baseline graph.
 set -Eeuo pipefail
 source "$(dirname -- "${BASH_SOURCE[0]}")/runtime.sh"
 
 usage() {
   cat <<'USAGE'
 Usage:
+  build-baseline.sh inspect --git-dir DIR --branches-file MAPPINGS.json
+  build-baseline.sh build --git-dir DIR --branches-file MAPPINGS.json --approved-plan PLAN.json \
+    --approval REF --operator NAME --manifest FILE [--sign | --signing-key KEY] [--ref-prefix refs/migration]
+
+MAPPINGS.json selects an explicit default and one or more {target,source_ref}
+mappings. Inspection prints a JSON plan: one node per distinct tip or recursively
+retained best merge base. Unrelated snapshots remain unrelated. Review the
+whole plan; only nodes[<source commit>].tree may be changed for approved cleanup.
+Build rechecks it against the frozen refs and writes a v2 manifest.
+
+Legacy two-branch interface (recorded runs, v1 manifest):
   build-baseline.sh inspect --git-dir DIR --base-branch NAME --development-branch NAME [source ref options]
   build-baseline.sh build --git-dir DIR --base-branch NAME --development-branch NAME \
     --main-commit OID --maint-commit OID --approval REF --operator NAME --manifest FILE [source ref options] \
@@ -64,8 +75,13 @@ MANIFEST=""
 SIGN=0
 SIGNING_KEY=""
 REF_PREFIX=refs/migration
+ORIGINAL_ARGS=("$@")
+GRAPH_MODE=0
 while (($#)); do
   case "$1" in
+    --branches-file|--approved-plan)
+      (($# >= 2)) || usage_error "$1 requires a value"
+      GRAPH_MODE=1; shift 2 ;;
     --git-dir|--base-branch|--main-branch|--development-branch|--maint-branch|--main-ref|--maint-ref|--main-commit|\
     --maint-commit|--main-tree|--maint-tree|--base-tree|--approval|--operator|\
     --manifest|--signing-key|--ref-prefix)
@@ -99,6 +115,11 @@ while (($#)); do
     *) usage_error "unknown argument: $1" ;;
   esac
 done
+
+if ((GRAPH_MODE)); then
+  migration_python "$MIGRATION_SCRIPTS/baseline_graph.py" "$SUBCOMMAND" "${ORIGINAL_ARGS[@]}"
+  exit
+fi
 
 [[ -n "$GIT_DIR_ARG" ]] || usage_error "--git-dir is required"
 [[ -n "$MAIN_BRANCH" && -n "$MAINT_BRANCH" ]] ||
@@ -146,7 +167,9 @@ MAIN_SOURCE=$(resolve_commit "$MAIN_REF")
 MAINT_SOURCE=$(resolve_commit "$MAINT_REF")
 MAIN_TREE=$(g rev-parse "$MAIN_SOURCE^{tree}")
 MAINT_TREE=$(g rev-parse "$MAINT_SOURCE^{tree}")
-BASES=$(g merge-base --all "$MAIN_SOURCE" "$MAINT_SOURCE" || true)
+rc=0
+BASES=$(g merge-base --all "$MAIN_SOURCE" "$MAINT_SOURCE") || rc=$?
+((rc == 0 || rc == 1)) || fail "git merge-base --all failed with exit $rc"
 BASE_COUNT=$(printf '%s\n' "$BASES" | awk 'NF { n++ } END { print n + 0 }')
 if [[ "$MAIN_SOURCE" == "$MAINT_SOURCE" ]]; then RELATION=equal
 elif ((BASE_COUNT == 0)); then RELATION=no-merge-base
@@ -196,7 +219,7 @@ if [[ "$SUBCOMMAND" == "inspect" ]]; then
   fi
   case "$RELATION" in
     no-merge-base|multiple-merge-bases)
-      printf 'STOP: %s; obtain an approved consolidation decision.\n' "$RELATION" >&2
+      printf 'STOP: %s is not representable in a v1 manifest; inspect with --branches-file and approve the graph plan instead.\n' "$RELATION" >&2
       exit 1 ;;
   esac
   exit 0
@@ -220,7 +243,7 @@ case "$APPROVAL$OPERATOR" in *$'\n'*) usage_error "approval/operator must be sin
   fail "drift: $MAINT_REF is $MAINT_SOURCE, approved $MAINT_COMMIT_ARG; recapture and reapprove"
 case "$RELATION" in
   no-merge-base|multiple-merge-bases)
-    fail "$RELATION between $MAIN_REF and $MAINT_REF; stop for an approved consolidation decision" ;;
+    fail "$RELATION between $MAIN_REF and $MAINT_REF; inspect with --branches-file and approve the graph plan instead" ;;
 esac
 
 approved_tree() {

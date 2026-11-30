@@ -160,7 +160,13 @@ Keep the run directory private. `migration_private_dir` uses mode 0700 on Unix a
 
 ### S3. Fill in the inputs
 
-Fill in `inputs.json` in the run directory using the [field reference](#inputsjson-fields). This step follows S2 because S2 creates the file, and any lookups the values need, such as source refs, are then journaled with the run. `main` and `26A` are example names; the scripts have no default branch names. The operator, approval reference and commit identity are written into every baseline commit, so anyone who can read the target sees them, and changing them means rebuilding the baseline.
+Fill in `inputs.json` in the run directory using the [field reference](#inputsjson-fields). For a new run use schema `clean-cut-migration-inputs/v3` and replace its `branches` object with the approved mapping. For example:
+
+```json
+{"default":"stable","mappings":[{"target":"integration"},{"target":"stable","source_ref":"refs/heads/stable"},{"target":"release/long-term","source_ref":"refs/tags/lts-cut"}]}
+```
+
+In this example `integration` comes from `refs/heads/integration` and `lts-cut` must be a lightweight tag pointing directly to a commit. Omitted, null and blank source refs mean `refs/heads/<target>`. Ask for every target name and which is the default; neither names nor ancestry are inferred. Journal discovery after S2. The operator, approval reference and commit identity appear in every published baseline commit; changing them requires a rebuild.
 
 Ask which accounts and credential types `gh` will use for each host and which credential Git will use for the target push. Ask whether the baseline may contain workflow files; if unknown, plan for workflow-write access now. Request the required authorization at [A2](#a2-check-the-tools-and-authentication), without asking for tokens or secret values.
 
@@ -168,7 +174,7 @@ Record the freeze, backup and rollback owners and the acceptance checks in `stat
 
 ### S4. Load the inputs in every shell
 
-Each shell-tool call can start a fresh process, so variables, functions and the working directory do not carry over. Run this block now and at the start of every later shell, using approved path overrides where supplied. In a new shell, also repeat the assignments that earlier steps made: A7's two URLs from A7 on, D1's `PUBLISH_ARGS`, with any review flags, from D1 on, and E1's `CONFIG_ARGS` from E1 on.
+Each shell-tool call can start a fresh process. Set `RUN_DIR`, `ACTOR`, `PHASE` and the current `ATTEMPT` in every shell before this block. Restore any recorded `INPUTS`, `BRANCHES_FILE`, `INSPECT`, `PLAN_DRAFT`, `APPROVED_PLAN`, `CONSTRUCTION` and `MANIFEST` paths from the checkpoint when continuing earlier work; a new journal attempt does not mean a new baseline. Also repeat A7's canonical URL assignments, D1's reviewed `PUBLISH_ARGS` and E1's `CONFIG_ARGS` when those steps need them.
 
 ```bash
 set -Eeuo pipefail
@@ -188,27 +194,32 @@ SOURCE_HOST=$(jq -er '.source.host' "$INPUTS")
 SOURCE_REPO=$(jq -er '.source.repository' "$INPUTS")
 TARGET_HOST=$(jq -er '.target.host' "$INPUTS")
 TARGET_REPO=$(jq -er '.target.repository' "$INPUTS")
-BRANCHES=$(jq -ec -f "$SCRIPTS/branch-inputs.jq" "$INPUTS")
-BASE_BRANCH=$(jq -r '.base' <<<"$BRANCHES")
-DEV_BRANCH=$(jq -r '.development' <<<"$BRANCHES")
-BASE_REF=$(jq -r '.source_base_ref' <<<"$BRANCHES")
-DEV_REF=$(jq -r '.source_development_ref' <<<"$BRANCHES")
-for ref in "$BASE_REF" "$DEV_REF" "refs/heads/$BASE_BRANCH" "refs/heads/$DEV_BRANCH"; do
-  git check-ref-format "$ref"
-done
-git check-ref-format --branch "$BASE_BRANCH" >/dev/null
-git check-ref-format --branch "$DEV_BRANCH" >/dev/null
-migration_check_refs "refs/heads/$BASE_BRANCH" "refs/heads/$DEV_BRANCH"
+: "${PHASE:?set journal phase}" "${ATTEMPT:?set journal attempt}"
+BRANCHES_FILE=${BRANCHES_FILE:-"$RUN_DIR/reports/branches-$ATTEMPT.json"}
+normalized=$(jq -ec --arg layout graph -f "$SCRIPTS/branch-inputs.jq" "$INPUTS")
+if [[ -e "$BRANCHES_FILE" ]]; then
+  cmp "$BRANCHES_FILE" <(printf '%s\n' "$normalized")
+else
+  (set -C; printf '%s\n' "$normalized" > "$BRANCHES_FILE")
+fi
+DEFAULT_BRANCH=$(jq -er '.default' "$BRANCHES_FILE")
+jq -er '.mappings[].target | "refs/heads/" + .' "$BRANCHES_FILE" | migration_check_refs
+jq -er '.mappings[] | [.target,.source_ref] | @tsv' "$BRANCHES_FILE" |
+  while IFS=$'\t' read -r branch ref; do
+    git check-ref-format --branch "$branch" >/dev/null
+    git check-ref-format "$ref"
+  done
 SOURCE_GH_API_VERSION=$(jq -er '.api_versions.source' "$INPUTS")
 TARGET_GH_API_VERSION=$(jq -er '.api_versions.target' "$INPUTS")
 export SOURCE_GH_API_VERSION TARGET_GH_API_VERSION
 EXCEPTIONS=$(jq -er '.exceptions_file' "$INPUTS")
 EXCEPTIONS=$(migration_path "$EXCEPTIONS" "$RUN_DIR")
 BACKUP="$RUN_DIR/source-archive-backup.git"
-CONSTRUCTION="$RUN_DIR/source-construction.git"
-MANIFEST="$RUN_DIR/lean-baseline-manifest.json"
-BRANCH_ARGS=(--base-branch "$BASE_BRANCH" --development-branch "$DEV_BRANCH"
-  --main-ref "$BASE_REF" --maint-ref "$DEV_REF")
+CONSTRUCTION=${CONSTRUCTION:-"$RUN_DIR/source-construction.git"}
+MANIFEST=${MANIFEST:-"$RUN_DIR/lean-baseline-manifest.json"}
+INSPECT=${INSPECT:-"$RUN_DIR/reports/inspect-$ATTEMPT.json"}
+PLAN_DRAFT=${PLAN_DRAFT:-"$RUN_DIR/reports/plan-draft-$ATTEMPT.json"}
+APPROVED_PLAN=${APPROVED_PLAN:-"$RUN_DIR/reports/approved-plan-$ATTEMPT.json"}
 ```
 
 The block stops while `inputs.json` is incomplete. [`check-inputs.jq`](scripts/check-inputs.jq) prints one line for each missing or invalid field, such as `approval_reference: required`, and `git check-ref-format` then checks the branch and ref names. The size metric and threshold may remain blank during intake; agree them after source and selected-tree measurements, then run `check-size-acceptance.jq` before C1. Correct other missing values and run the block again. Use real names and references: the check confirms a value's form, not that it is true.
@@ -225,7 +236,7 @@ Set `RUN_DIR`, `ACTOR`, `PHASE` and a new `ATTEMPT` number, then run the [S4](#s
 
 ### R2. Read the record
 
-Read `state.json`, the journal, the inputs, the manifest and the latest numbered reports.
+Read `state.json`, the journal, the inputs, the manifest (if built) and the numbered evidence. Keep recorded v1/v2 inputs intact. S4 normalizes them to the same graph mapping as v3, using the name recorded under `branches.main` (v1) or `branches.base` (v2) as the default. Older two-branch consumers can still use their original `branch-inputs.jq` invocation and builder flags with their original inputs and approvals; never feed the old `KEY=VALUE` inspection to `--approved-plan`. For new construction use B8–C3. For an already approved `lean-baseline-manifest/v1`, reconcile its original construction refs, trees, approvals and source mapping with the frozen evidence; resume at the first unverified step with that manifest. D1–D4 accept v1 and v2 without conversion or a rebuild. Never manufacture an approval for a legacy run.
 
 ### R3. Compare the record with the live state
 
@@ -304,7 +315,7 @@ Confirm each API version with a successful read-only call and the host's documen
 
 ### A5. Gate: target preparation
 
-Record the operator mode, the canonical source identity, the target host and name, the intended visibility, and permission to create or use the empty target and to disable its Actions. Journal the approval. A6 to A10 then verify the actual target state, including the rules for both branches, before capture.
+Record the operator mode, the canonical source identity, the target host and name, the intended visibility, and permission to create or use the empty target and to disable its Actions. Journal the approval. A6 to A10 then verify the actual target state, including the rules for every mapped branch, before capture.
 
 ### A6. Create the target (only if missing and approved)
 
@@ -344,20 +355,21 @@ gh api --hostname "$TARGET_HOST" -H "X-GitHub-Api-Version: $TARGET_GH_API_VERSIO
 
 ### A9. Read the target rules
 
-Read the active rules for both branch names. The endpoint answers for branches that do not exist yet:
+Read and label the active rules for every mapped target, including names with slashes and aliases. The endpoint answers for names that do not exist yet:
 
 ```bash
-for branch in "$BASE_BRANCH" "$DEV_BRANCH"; do
+jq -er '.mappings[].target' "$BRANCHES_FILE" | while IFS= read -r branch; do
+  printf '# refs/heads/%s\n' "$branch"
   encoded=$(jq -rn --arg name "$branch" '$name | @uri')
   gh api --hostname "$TARGET_HOST" -H "X-GitHub-Api-Version: $TARGET_GH_API_VERSION" \
     --paginate "repos/$TARGET_REPO/rules/branches/$encoded?per_page=100" \
-    --jq '.[] | {type,ruleset_id,ruleset_source_type,ruleset_source}'
+    --jq '.[] | {type,parameters,ruleset_id,ruleset_source_type,ruleset_source}'
 done > "$RUN_DIR/reports/target-rules-$ATTEMPT.txt"
 ```
 
 ### A10. Review the rules and integrations
 
-Empty output from A9 does not rule out push rules, required checks or integrations. Review the rule parameters and inherited policy with the responsible administrator, and record a disposition for every rule. Resolve any signing requirement before building, and update `signing` in `inputs.json` to match. Organization apps and webhooks keep working while Actions is disabled, so their owners review them as well.
+An empty rule list for a name does not rule out push rules, required checks or integrations. Review the rule parameters and inherited policy with the responsible administrator, including what happens if the host initially picks a different default from the intended E3 default. Record a disposition for every rule. Resolve any signing requirement before building, and update `signing` in `inputs.json` to match. Organization apps and webhooks keep working while Actions is disabled, so their owners review them as well.
 
 ## Stage B. Capture the frozen source
 
@@ -439,14 +451,14 @@ bash "$SCRIPTS/rank-blobs.sh" --git-dir "$BACKUP" --limit 50 > "$RUN_DIR/reports
 
 ### B8. Inspect the source tips
 
-This block shows the full journal pattern that every command step follows. Read the inspection's `KEY=VALUE` output as data; never `source` it, and never use the output of a failed inspection.
+This block shows the journal pattern for each command step. `inspect` reads the frozen construction mirror and writes **only JSON** to stdout. Keep stderr separate. Never use a partial or failed inspection. Record the paths of the normalized mapping and original inspection in the checkpoint.
 
 ```bash
 PHASE=capture
-report="reports/inspect-$ATTEMPT.txt"
-[[ ! -e "$RUN_DIR/$report" ]]
+report=${INSPECT#"$RUN_DIR/"}
+[[ ! -e "$INSPECT" ]]
 journal --event intent --action "Inspect frozen source refs" --reference "$report"
-if bash "$SCRIPTS/build-baseline.sh" inspect --git-dir "$CONSTRUCTION" "${BRANCH_ARGS[@]}" > "$RUN_DIR/$report"; then
+if (set -C; bash "$SCRIPTS/build-baseline.sh" inspect --git-dir "$CONSTRUCTION" --branches-file "$BRANCHES_FILE" > "$INSPECT"); then
   journal --event pass --action "Inspected frozen refs" --exit-code 0 --reference "$report"
 else
   rc=$?
@@ -457,43 +469,65 @@ fi
 
 ### B9. Read the inspection values
 
-Load the values B10 uses. In a new shell, run this block again before B10. If `ATTEMPT` has changed since B8, first set `INSPECT` to the B8 report that C1 will approve.
+Check the plan and make a working copy once. `branches` binds every target and source ref to its frozen `source_commit`. `nodes` is keyed by source commit, not by branch name. Each node has a `source_tree`, an ordered `parents` list of immediate retained source ancestors, and an initially identical proposed `tree`. Read the full plan with the owners.
 
 ```bash
-INSPECT=${INSPECT:-"$RUN_DIR/reports/inspect-$ATTEMPT.txt"}
-kv() { sed -n "s/^$1=//p" "$INSPECT"; }
-MAIN_SOURCE=$(kv MAIN_SOURCE); MAIN_TREE=$(kv MAIN_TREE)
-MAINT_SOURCE=$(kv MAINT_SOURCE); MAINT_TREE=$(kv MAINT_TREE)
-MERGE_BASE=$(kv MERGE_BASE)
+jq -e --slurpfile b "$BRANCHES_FILE" '
+  .schema == "lean-baseline-plan/v1" and .default_branch == $b[0].default and
+  ([.branches[] | {target,source_ref}] == $b[0].mappings) and
+  all(.nodes[]; .tree == .source_tree)' "$INSPECT" >/dev/null
+(set -C; cat "$INSPECT" > "$PLAN_DRAFT")
+jq . "$PLAN_DRAFT"
 ```
+
+Duplicate tips are aliases for one node, not unrelated roots. The plan includes all best merge bases of every retained pair, recursively to a fixed point. In a criss-cross there can be multiple best bases, themselves with retained ancestors. Unrelated tips need no parent edge; a selected merge can bridge two unrelated histories without making either one ancestor of the other. Parents are sorted by source OID, not historical first-parent order; test release tools that depend on the latter. The default branch makes no ancestry claim. Stop on any unexplained ref, tree or edge; never choose one arbitrary base or invent a common root.
 
 ### B10. Review the selected trees
 
-Review the trees that will be published, their largest files and any content that still points at the archive:
+Inspect every distinct proposed tree, including trees used only by internal nodes. Feed **tree IDs**, not historical commit IDs, to the object walk: trees reach their contents but cannot bring in commit ancestry. The object-size report counts shared Git objects once, excluding LFS payloads and the not-yet-built synthetic commits.
 
 ```bash
-bash "$SCRIPTS/rank-blobs.sh" --git-dir "$CONSTRUCTION" --limit 50 -- \
-  --no-walk "$MAIN_SOURCE" "$MAINT_SOURCE" "$MERGE_BASE" > "$RUN_DIR/reports/selected-blobs-$ATTEMPT.txt"
-for tree in "$MERGE_BASE^{tree}" "$MAIN_TREE" "$MAINT_TREE"; do
+trees="$RUN_DIR/reports/selected-tree-ids-$ATTEMPT.txt"
+jq -er '.nodes[].tree' "$PLAN_DRAFT" | LC_ALL=C sort -u > "$trees"
+bash "$SCRIPTS/rank-blobs.sh" --git-dir "$CONSTRUCTION" --limit 50 -- --stdin \
+  < "$trees" > "$RUN_DIR/reports/selected-blobs-$ATTEMPT.txt"
+git --git-dir="$CONSTRUCTION" rev-list --objects --disk-usage --stdin \
+  < "$trees" > "$RUN_DIR/reports/selected-object-size-$ATTEMPT.txt"
+while IFS= read -r tree; do
+  [[ $(git --git-dir="$CONSTRUCTION" cat-file -t "$tree") == tree ]]
+  printf '# tree %s\n' "$tree"
   git --git-dir="$CONSTRUCTION" ls-tree -r --long "$tree"
-done > "$RUN_DIR/reports/selected-trees-$ATTEMPT.txt"
-git --git-dir="$CONSTRUCTION" rev-list --objects --disk-usage --no-walk \
- "$MAIN_SOURCE" "$MAINT_SOURCE" "$MERGE_BASE" \
- > "$RUN_DIR/reports/selected-object-size-$ATTEMPT.txt"
-for tree in "$MAIN_TREE" "$MAINT_TREE"; do
+done < "$trees" > "$RUN_DIR/reports/selected-trees-$ATTEMPT.txt"
+while IFS= read -r tree; do
+  printf '# tree %s\n' "$tree"
   for path in .lfsconfig .gitmodules; do
     if git --git-dir="$CONSTRUCTION" cat-file -e "$tree:$path" 2>/dev/null; then
-      git --git-dir="$CONSTRUCTION" show "$tree:$path"
+      printf '%s keys:\n' "$path"
+      git --git-dir="$CONSTRUCTION" config --blob "$tree:$path" --name-only --list
     fi
   done
-done
-git --git-dir="$CONSTRUCTION" grep -n -F -e "$SOURCE_REPO" "$MAIN_TREE" "$MAINT_TREE" ||
-  { status=$?; test "$status" -eq 1; }
+  git --git-dir="$CONSTRUCTION" grep -I -l -F -e "$SOURCE_REPO" "$tree" -- ||
+    { status=$?; [[ $status -eq 1 ]] || exit "$status"; }
+done < "$trees"
 ```
+
+The last loop lists configuration key names, not values. Review the actual endpoints, relative URLs, fetch filters, gitlinks and any credential-bearing content in the owners' secure local review environment; do not copy credentials into logs. Record approved, credential-free destinations and dispositions.
 
 ### B11. Decide on large files and archive references
 
-For future clean-cut migrations, recommend Git LFS for retained non-text assets by default while keeping text files in Git; flag unusually large text files in the post-migration note. For this run, the owners decide whether to change each large file and archive reference in an approved cleaned tree or keep it. Journal each decision. The [technical guide](README.md) explains what to look for in §6.4 and the size limits in §6.2.
+For future clean-cut migrations, recommend Git LFS for retained non-text assets by default while keeping text files in Git; flag unusually large text files in the post-migration note. Obtain an owner disposition for large files, workflows, LFS endpoints/payloads, submodules and archive references at tips and internal nodes. Journal each decision. See technical guide §6.2 and §6.4.
+
+If content must change, prepare a cleaned tree in the construction object store under separate content approval. Edit **only** `.nodes[<source commit>].tree` in the draft; an override affects every branch using that node. Review the full diff with the owner in a secure local viewer before editing the draft; a summary is not approval and a raw cleanup diff may contain secrets. For example, with `NODE` and `TREE` set to the full retained source commit and approved replacement tree IDs:
+
+```bash
+old_tree=$(jq -er --arg n "$NODE" '.nodes[$n].source_tree' "$PLAN_DRAFT")
+[[ $(git --git-dir="$CONSTRUCTION" cat-file -t "$TREE") == tree ]]
+git --git-dir="$CONSTRUCTION" diff --stat "$old_tree" "$TREE" --
+jq --arg n "$NODE" --arg t "$TREE" '.nodes[$n].tree = $t' "$PLAN_DRAFT" > "$PLAN_DRAFT.new"
+mv "$PLAN_DRAFT.new" "$PLAN_DRAFT"
+```
+
+Rerun B10 against the finished draft in a new measurement attempt and review the new reports, including payload availability for newly introduced LFS pointers. Do not edit the B8 inspection. A change to a mapping, frozen commit, source tree, parent or default needs a new inspection, not a draft edit.
 
 ## Stage C. Construct the approved baseline
 
@@ -501,20 +535,27 @@ Phase: `construction`.
 
 ### C1. Gate: construction
 
-After B7 and B10, set `size_acceptance.metric` and `size_acceptance.threshold` using the source-size and selected-object-size reports, then run:
+After B7 and the final B10, agree the size metric and threshold and fill `size_acceptance`. Save the exact candidate once, separately from both B8 and the editable draft. Check that removing only the proposed trees leaves the original inspection unchanged:
 
 ```bash
 jq -er -f "$SCRIPTS/check-size-acceptance.jq" "$INPUTS" >/dev/null
+(set -C; cat "$PLAN_DRAFT" > "$APPROVED_PLAN")
+jq -e --slurpfile original "$INSPECT" '
+  (del(.nodes[].tree) == ($original[0] | del(.nodes[].tree))) and
+  all(.nodes[]; (.tree | type) == "string")' "$APPROVED_PLAN" >/dev/null
+jq . "$APPROVED_PLAN"
+git hash-object --no-filters "$APPROVED_PLAN"
 ```
 
-The owners approve the two frozen commit IDs, the selected trees, the ancestry and merge base, the measured size and agreed threshold, any content overrides, the commit identity and the signing choice. Journal the approval. If size acceptance is incomplete, stop before C1 and complete it with the owner.
+Get owner approval for that file **by path and printed hash**: default, mappings, frozen source IDs, every parent list, source and approved tree (including each reviewed diff), measured size, threshold, external dependencies, commit identity and signing choice. Journal the approval and record these paths and the approved hash in the checkpoint. Treat the approved-plan file as immutable, even when approval is declined; changes need a new numbered file and approval. Do not build with incomplete size acceptance.
 
 ### C2. Build the baseline
 
-Set `MAIN_SOURCE` and `MAINT_SOURCE` to the approved base and development commit IDs; the scripts keep the older `main` and `maint` labels. The block sets the commit identity in this shell only, adds the signing option when `signing.required` is `true`, and builds:
+Load `APPROVED_PLAN_HASH` from C1's recorded approval (not by hashing the current candidate). Check the file against it, then set the commit identity in this shell only and build:
 
 ```bash
 log=$(logfile C2)
+[[ $(git hash-object --no-filters "$APPROVED_PLAN") == "${APPROVED_PLAN_HASH:?set from C1 approval}" ]]
 GIT_AUTHOR_NAME=$(jq -er '.commit_identity.name' "$INPUTS")
 GIT_AUTHOR_EMAIL=$(jq -er '.commit_identity.email' "$INPUTS")
 export GIT_AUTHOR_NAME GIT_AUTHOR_EMAIL
@@ -522,41 +563,86 @@ export GIT_COMMITTER_NAME="$GIT_AUTHOR_NAME"
 export GIT_COMMITTER_EMAIL="$GIT_AUTHOR_EMAIL"
 OPERATOR=$(jq -er '.operator' "$INPUTS")
 APPROVAL=$(jq -er '.approval_reference' "$INPUTS")
-BUILD_ARGS=(--main-commit "$MAIN_SOURCE" --maint-commit "$MAINT_SOURCE"
+BUILD_ARGS=(--branches-file "$BRANCHES_FILE" --approved-plan "$APPROVED_PLAN"
   --approval "$APPROVAL" --operator "$OPERATOR" --manifest "$MANIFEST")
 SIGNING=$(jq -r '.signing.required' "$INPUTS")
 if [[ $SIGNING == true ]]; then
   KEY_REFERENCE=$(jq -r '.signing.key_reference // ""' "$INPUTS")
   if [[ -n $KEY_REFERENCE ]]; then BUILD_ARGS+=(--signing-key "$KEY_REFERENCE"); else BUILD_ARGS+=(--sign); fi
 fi
-bash "$SCRIPTS/build-baseline.sh" build --git-dir "$CONSTRUCTION" "${BRANCH_ARGS[@]}" "${BUILD_ARGS[@]}" 2>&1 |
+bash "$SCRIPTS/build-baseline.sh" build --git-dir "$CONSTRUCTION" "${BUILD_ARGS[@]}" 2>&1 |
   tee "$RUN_DIR/$log"
 ```
 
-A blank `signing.key_reference` signs with the configured key. For approved cleaned trees that exist in the construction mirror and whose differences were reviewed, add `--main-tree`, `--maint-tree` or `--base-tree` to `BUILD_ARGS` before the build command. Journal every extra argument and run the command exactly as approved.
+A blank `signing.key_reference` signs with the configured key when signing is required. `build` recomputes the plan from the mapping and frozen source, checks it against the approved plan, and uses the approved tree for each synthetic node. No source commit is a synthetic parent. Do not mix legacy flags with this invocation.
 
-`build` creates the construction refs before it writes the manifest. If it fails after that point, inspect both before retrying.
+After a failure, inspect both the manifest and construction refs before retrying. Neither a file nor loose synthetic objects alone prove successful construction.
 
 ### C3. Check the manifest and the new graph
 
-Check the manifest's source commit IDs, trees, topology, signing state and `target_refs` against the approval, and look at the new graph:
+Compare the v2 manifest with the immutable plan. Check the target map, commit count and construction map, then compare the **entire reachable graph** with the approved node trees and parent commits. These checks use stdin so an arbitrary number of heads does not become a single command-line argument list:
 
 ```bash
-git --git-dir="$CONSTRUCTION" log --graph --format='%h %s%n%(trailers)' \
-  "refs/migration/heads/$BASE_BRANCH" "refs/migration/heads/$DEV_BRANCH"
-jq . "$MANIFEST"
+jq -e --slurpfile p "$APPROVED_PLAN" '
+  . as $m | .schema == "lean-baseline-manifest/v2" and
+  .default_branch == $p[0].default_branch and .branches == $p[0].branches and
+  ((.nodes | del(.[].commit)) == $p[0].nodes) and
+  (.baseline.commit_count == (.nodes | length)) and
+  (.target_refs == ([.branches[] | {key:("refs/heads/" + .target),value:$m.nodes[.source_commit].commit}] | from_entries)) and
+  (.baseline.construction_refs == (.target_refs | with_entries(.key |= ($m.baseline.ref_prefix + "/" + ltrimstr("refs/")))))' "$MANIFEST" >/dev/null
+expected="$RUN_DIR/reports/expected-graph-$ATTEMPT.txt"
+actual="$RUN_DIR/reports/constructed-graph-$ATTEMPT.txt"
+jq -er '.nodes as $n | $n[] | ([.commit,.tree] + [.parents[] as $p | $n[$p].commit]) | join(" ")' \
+  "$MANIFEST" | LC_ALL=C sort > "$expected"
+jq -er '.baseline.construction_refs | to_entries[] | [.key,.value] | @tsv' "$MANIFEST" |
+  while IFS=$'\t' read -r ref oid; do
+    [[ $(git --git-dir="$CONSTRUCTION" show-ref --verify --hash "$ref") == "$oid" ]] || exit 1
+  done
+jq -er '.target_refs[]' "$MANIFEST" | git --git-dir="$CONSTRUCTION" log --no-show-signature --stdin --format='%H %T %P' |
+  sed 's/ $//' | LC_ALL=C sort > "$actual"
+diff -u "$expected" "$actual"
+jq -er '.target_refs[]' "$MANIFEST" | git --git-dir="$CONSTRUCTION" log --stdin --graph --format='%h %s%n%(trailers)'
 ```
+
+Review the manifest's metadata, identity, approval and signing against C1. For example, check the exact operator/approval and signing choice, and verify any required signatures in the construction mirror using the owner's trusted verification setup:
+
+```bash
+jq -e --slurpfile inputs "$INPUTS" '
+  .operator == $inputs[0].operator and .approval == $inputs[0].approval_reference and
+  .signed == $inputs[0].signing.required' "$MANIFEST" >/dev/null
+if [[ $(jq -r '.signed' "$MANIFEST") == true ]]; then
+  jq -er '.nodes[].commit' "$MANIFEST" |
+    while IFS= read -r oid; do git --git-dir="$CONSTRUCTION" verify-commit "$oid" || exit 1; done
+fi
+```
+
+Only `<ref_prefix>/heads/<target>` refs are created for this construction; internal nodes are reachable from them. The destination gets the `target_refs` map only, never the construction namespace or original history.
 
 ### C4. Rebuild (only if the owners approve a new baseline)
 
-Before publication, for example after the owners approve a newer source tip, rename the old manifest (`build` will not overwrite it) and delete the construction refs:
+For an approved pre-publication rebuild on the **same frozen source**, preserve the old mirror, plans and manifest, including any partial build. Start a new `ATTEMPT` with new paths. Instead of deleting a namespace (which could contain source refs), use a fresh construction mirror:
 
 ```bash
-git --git-dir="$CONSTRUCTION" for-each-ref --format='delete %(refname)' refs/migration/ |
-  git --git-dir="$CONSTRUCTION" update-ref --stdin
+unset BRANCHES_FILE INSPECT PLAN_DRAFT APPROVED_PLAN APPROVED_PLAN_HASH
+CONSTRUCTION="$RUN_DIR/source-construction-$ATTEMPT.git"
+MANIFEST="$RUN_DIR/lean-baseline-manifest-$ATTEMPT.json"
 ```
 
-This deletes every ref under `refs/migration/`, so first check that the source has none of its own there. Then repeat the affected steps in a new attempt, with a new C1 approval.
+Now run S4 to materialize the new mapping and plan paths, restore A7's URLs and compare the new mirror against the original untouched backup:
+
+```bash
+[[ ! -e "$CONSTRUCTION" && ! -e "$MANIFEST" ]]
+git ls-remote --refs "$SOURCE_URL" | migration_check_refs
+git clone --mirror "$SOURCE_URL" "$CONSTRUCTION"
+git --git-dir="$CONSTRUCTION" fsck --full
+for repo in "$BACKUP" "$CONSTRUCTION"; do
+  git --git-dir="$repo" for-each-ref --format='%(refname) %(objectname)' |
+    LC_ALL=C sort > "$RUN_DIR/reports/refs-${repo##*/}-$ATTEMPT.txt"
+done
+diff -u "$RUN_DIR/reports/refs-${BACKUP##*/}-$ATTEMPT.txt" "$RUN_DIR/reports/refs-${CONSTRUCTION##*/}-$ATTEMPT.txt"
+```
+
+If the source changed, stop: open a new run to freeze, capture and inventory it with a new backup and source-commit list. Otherwise restore required construction LFS payloads (B5), repeat B8–C3 with new files and a new C1 approval, and record the selected paths. Repeat D1 and D2; an earlier approval never covers the new manifest. If publication may already have occurred, reconcile the live target at F1 before considering a rebuild.
 
 ## Stage D. Publish and verify
 
@@ -566,22 +652,40 @@ Phase: `publication`.
 
 If the approved baseline contains files under `.github/workflows/`, check the credential **Git will use for the target push** before uploading LFS. When Git uses the target host's `gh` OAuth login over HTTPS, confirm the active account and `workflow` scope with `gh auth status --hostname "$TARGET_HOST"` in the operator's terminal. If the scope is missing, the operator can authorize `gh auth refresh --hostname "$TARGET_HOST" --scopes workflow` there and recheck. For other Git credentials, confirm workflow-write access for that credential instead. Record the finding, not the credential output. Disabled Actions and a passing dry run do not grant workflow-write access. If D3 already failed, inspect the target refs before following the [recovery table](#recovery-by-observed-state); a credential refresh is not retry approval.
 
-Build the publication arguments once and reuse them. The dry run changes nothing:
+Reconcile the normalized mapping and manifest, including on resume. This helper works for a recorded v1 manifest or a graph v2 manifest. Run the definition in each shell that uses it (D1, E3 and X7):
+
+```bash
+check_manifest_mapping() {
+  jq -e --slurpfile b "$BRANCHES_FILE" '
+    (if .schema == "lean-baseline-manifest/v2" then
+       {default:.default_branch,mappings:[.branches[] | {target,source_ref}]}
+     elif .schema == "lean-baseline-manifest/v1" then
+       {default:.source.main.branch,mappings:[(.source.main,.source.maintenance) | {target:.branch,source_ref:.ref}]}
+     else error("unsupported manifest") end) as $m |
+    ($m | .mappings |= sort_by(.target)) == ($b[0] | .mappings |= sort_by(.target)) and
+    (.target_refs | keys) == ([$m.mappings[].target | "refs/heads/" + .] | sort)' "$MANIFEST" >/dev/null
+}
+check_manifest_mapping
+```
+
+Build the publication arguments once and reuse them. The dry run changes nothing on the target. For an independent empty-target pack estimate, stream the manifest tip IDs to `pack-objects`; every internal synthetic node is reachable from them. Never measure `--all` in the construction mirror, which also holds the archive:
 
 ```bash
 PUBLISH_ARGS=(--manifest "$MANIFEST" --git-dir "$CONSTRUCTION"
   --source-url "$SOURCE_URL" --target-url "$TARGET_URL"
   --target-host "$TARGET_HOST" --target-repo "$TARGET_REPO"
   --max-push-bytes "$(jq -er '.max_push_bytes' "$INPUTS")")
+jq -er '.target_refs[]' "$MANIFEST" | git --git-dir="$CONSTRUCTION" pack-objects --revs --stdout |
+  wc -c > "$RUN_DIR/reports/push-pack-bytes-$ATTEMPT.txt"
 log=$(logfile D1)
 bash "$SCRIPTS/publish-baseline.sh" "${PUBLISH_ARGS[@]}" 2>&1 | tee "$RUN_DIR/$log"
 ```
 
-If the dry run stops on active rules or a root `.lfsconfig`, complete the owner review first, then add `--rules-reviewed` or `--lfsconfig-reviewed` to `PUBLISH_ARGS` and run the dry run again.
+If the dry run stops on active rules or a root `.lfsconfig`, complete the owner review first. In a new attempt append only the corresponding reviewed flag(s) to `PUBLISH_ARGS`, set a fresh `log=$(logfile D1)` and rerun the `publish-baseline.sh` dry-run command with those arguments. Use exactly the passing argument set at D3.
 
 ### D2. Gate: publication
 
-Review the confirmed freeze or permitted B1 test-rehearsal waiver, and verify D1's source-drift check passed. A B1 waiver is not valid for production, archival, cutover or source writes. Journal the passing dry run and the approval, tied to the exact manifest, target ID, refs and commit IDs, Actions state and LFS plan.
+Review the confirmed freeze or permitted B1 test-rehearsal waiver, and verify D1's source-drift check passed for all mapped refs. A B1 waiver is not valid for production, archival, cutover or source writes. Review every target's effective rules, workflow and LFS findings across the reachable graph, the pack estimate and destination limit. Journal the passing dry run and the approval, tied to the exact manifest, target ID, refs and commit IDs, Actions state and LFS plan.
 
 ### D3. Publish
 
@@ -592,7 +696,7 @@ log=$(logfile D3)
 bash "$SCRIPTS/publish-baseline.sh" "${PUBLISH_ARGS[@]}" --apply 2>&1 | tee "$RUN_DIR/$log"
 ```
 
-Never raise the size limit to get past a platform limit, remove a failing rule check, or switch to another target URL. A changed manifest or destination needs a new publication approval. Keep the source frozen throughout. If the command fails or the connection drops, go to [F1](#f1-stop-and-record-the-blocker) and read the target refs before anything else.
+The publisher streams LFS refs to `git lfs push --all … --stdin` before the atomic Git update. Its private push-only temporary remote holds the exact `<oid>:refs/heads/<target>` refspecs and has no fetch mapping: `--atomic --force-with-lease` expects absent refs. Do not hand-build a push command or widen its scope. Never raise the size limit to bypass a host limit, remove a failing rule check, or switch to another target URL. A changed manifest or destination needs a new publication approval. Keep the source frozen (or within the recorded B1 test-rehearsal waiver). If the command fails or the connection drops, go to [F1](#f1-stop-and-record-the-blocker) and read the target refs before anything else.
 
 ### D4. Verify a fresh mirror
 
@@ -602,13 +706,15 @@ After a successful publication, or after an interruption where the target shows 
 VERIFY_MIRROR="$RUN_DIR/target-verification-$ATTEMPT.git"
 VERIFY_REPORT="$RUN_DIR/reports/verify-$ATTEMPT.json"
 git clone --mirror "$TARGET_URL" "$VERIFY_MIRROR"
+ARCHIVE_ARGS=(--archive-reference "$SOURCE_URL")
+if [[ $SOURCE_REPO != "$TARGET_REPO" ]]; then ARCHIVE_ARGS+=(--archive-reference "$SOURCE_REPO"); fi
 bash "$SCRIPTS/verify-lean-repo.sh" --manifest "$MANIFEST" --repo "$VERIFY_MIRROR" \
   --source-commits "$RUN_DIR/source-original-commit-oids.txt" \
   --lfs-url "${TARGET_URL%/}/info/lfs" \
-  --archive-reference "$SOURCE_URL" --report "$VERIFY_REPORT"
+  "${ARCHIVE_ARGS[@]}" --report "$VERIFY_REPORT"
 ```
 
-GitHub's canonical HTTPS clone URLs end in `.git`; confirm this before deriving the LFS URL. When the source and target repository names differ, also pass `--archive-reference "$SOURCE_REPO"`. The same `OWNER/REPO` can be valid on two hosts, so review each hit in context. Always pass `--source-commits`, and `--lfs-url` when the baseline uses LFS.
+GitHub's canonical HTTPS clone URLs end in `.git`; confirm this before deriving the LFS URL. `ARCHIVE_ARGS` includes the source URL and, when the names differ, `OWNER/REPO`. The same `OWNER/REPO` can be valid on two hosts, so review each hit in context. Always pass `--source-commits`, and `--lfs-url` when the baseline uses LFS.
 
 | Exit | Action |
 |---|---|
@@ -618,7 +724,7 @@ GitHub's canonical HTTPS clone URLs end in `.git`; confirm this before deriving 
 | `3` | Get an owner disposition for every review item, remediate where required and rerun. Exit `3` is not a pass. |
 | Other | An unexpected command error stopped the script before it wrote a report, for example a malformed `.lfsconfig`. Fix the cause and rerun. |
 
-Review flags never waive a hard failure. Pass `--submodules-reviewed` only after checking the pinned commits and nested modules without archive credentials. A report can keep review items that have documented, approved dispositions (technical guide §10).
+Review flags never waive a hard failure. Submodule and literal `--archive-reference` checks cover **all retained snapshots**, not just the mapped tips. Record an owner disposition even for a dependency found only at an internal merge base. Pass `--submodules-reviewed` only after checking pinned commits and nested modules without archive credentials at every affected snapshot. A report can keep review items that have documented, approved dispositions (technical guide §10).
 
 ## Stage E. Configure, accept and cut over
 
@@ -647,16 +753,17 @@ Ask the operator for the exact confirmation line the script asks for, `SOURCE ->
 
 ```bash
 log=$(logfile E3)
+check_manifest_mapping  # Restore D1's helper in a new shell.
 printf '%s\n' "$CONFIRM" | bash "$SCRIPTS/recreate-config.sh" "${CONFIG_ARGS[@]}" --apply 2>&1 |
   tee "$RUN_DIR/$log"
 gh api --hostname "$TARGET_HOST" -H "X-GitHub-Api-Version: $TARGET_GH_API_VERSION" \
-  --method PATCH "repos/$TARGET_REPO" -f default_branch="$BASE_BRANCH" --silent
+  --method PATCH "repos/$TARGET_REPO" -f default_branch="$DEFAULT_BRANCH" --silent
 actual_default=$(gh api --hostname "$TARGET_HOST" -H "X-GitHub-Api-Version: $TARGET_GH_API_VERSION" \
   "repos/$TARGET_REPO" --jq .default_branch)
-[[ "$actual_default" == "$BASE_BRANCH" ]]
+[[ "$actual_default" == "$DEFAULT_BRANCH" ]]
 ```
 
-Both writes must fall within the E2 approval. If the source and target default branches are meant to differ, record the parity finding as an owner-approved difference; never hide a wrong target default. Keep Actions disabled and settle unsupported configuration with the accountable owners.
+Both writes must fall within the E2 approval. If the source and target default branches are meant to differ, record the parity finding as an owner-approved difference; never hide a wrong target default. Rerun A9 in a new report attempt against the created names and actual default (rules can target the default branch); have owners verify protections, required checks and bypass actors for each name at E4. Keep Actions disabled and settle unsupported configuration with the accountable owners.
 
 ### E4. Fill in the manual evidence
 
@@ -683,7 +790,39 @@ Apply the approved Actions policy rather than a new repository's defaults, then 
 
 ### E8. Complete final acceptance
 
-Complete technical guide §10 and §15: measured size, merges, fresh clones, nested submodules, builds and live automation on both branches. A production run also needs the rollback rehearsal ([E12](#e12-rehearse-the-rollback-only-in-rehearsal-mode)) from the run that `rehearsal_evidence_reference` names. In a rehearsal run, E12 completes §15's rollback item after cutover, so E9 can approve the rehearsal cutover with only that item open. Run E5 again for the final parity pass; cutover approval needs it and no other open mandatory gate.
+Complete technical guide §10 and §15 before routing writes. On the untouched D4 mirror, measure the target with the same method as B7. Compare with the **C1-approved** numeric threshold or percentage using [the size comparison in §15](README.md#choose-the-size-metric-and-threshold); record both measurements, units and verdict. The D1 push limit is not a size-reduction gate, and Git bytes exclude LFS payloads.
+
+```bash
+: "${VERIFY_MIRROR:?set to the verified D4 mirror}"
+{
+  git --git-dir="$VERIFY_MIRROR" count-objects -vH
+  git --git-dir="$VERIFY_MIRROR" rev-list --objects --all --disk-usage
+} > "$RUN_DIR/reports/target-size-$ATTEMPT.txt"
+bash "$SCRIPTS/rank-blobs.sh" --git-dir "$VERIFY_MIRROR" --limit 50 > "$RUN_DIR/reports/target-blobs-$ATTEMPT.txt"
+```
+
+In an environment without archive credentials, exercise **every mapped target**, even if two have the same commit: branch policy, workflow filters and deployment routing can differ by name. Use clean clones with the actual target origin. For example, after URL/LFS/submodule review, the following verifies the checkout and initializes nested submodules at each approved tip:
+
+```bash
+jq -er '.mappings[].target' "$BRANCHES_FILE" | {
+  i=0
+  while IFS= read -r branch; do
+    i=$((i + 1)); clone="$RUN_DIR/acceptance-$ATTEMPT-$i"
+    [[ ! -e "$clone" ]]
+    git clone --branch "$branch" "$TARGET_URL" "$clone" </dev/null
+    oid=$(jq -er --arg b "$branch" '.target_refs["refs/heads/" + $b]' "$MANIFEST")
+    [[ $(git -C "$clone" rev-parse HEAD) == "$oid" ]] || exit 1
+    git -C "$clone" submodule sync --recursive </dev/null
+    git -C "$clone" submodule update --init --recursive </dev/null
+    git -C "$clone" submodule status --recursive
+    printf '%s\t%s\t%s\n' "$branch" "$oid" "$clone"
+  done
+}
+```
+
+Run the named builds, release checks, CI, deployment and developer workflows against each applicable branch and record evidence or the owner's scoped disposition for each. Test representative integration pairs in these disposable clones as in [technical guide §10.2](README.md#102-functional-and-manual-checks): aliases need no merge, unrelated histories must stay unrelated, and a criss-cross may have several best bases. For one mapped branch, interbranch merge tests are not applicable; still test ordinary development on it. Do not write to the target outside the approved test scope.
+
+A production run also needs the rollback rehearsal ([E12](#e12-rehearse-the-rollback-only-in-rehearsal-mode)) from the run that `rehearsal_evidence_reference` names. In a rehearsal run, E12 completes §15's rollback item after cutover, so E9 can approve the rehearsal cutover with only that item open. Run E5 again with a fresh report name for the final parity pass; cutover approval needs it and no other open mandatory gate.
 
 ### E9. Gate: cutover
 
@@ -747,7 +886,7 @@ Present the case, the reason, the write freeze on both repositories, disabling t
 
 ### X3. Stop writes to the target
 
-The target owner blocks pushes to both target branches through the approved mechanism, such as a ruleset that restricts updates, and announces the rollback to developers and integration owners. Journal the freeze and when it took effect. If E7 enabled Actions, disable it again and confirm that the last command prints `false`:
+The target owner blocks writes to every mapped branch and any other writable target refs through the approved mechanism, such as a ruleset that restricts updates, and announces the rollback to developers and integration owners. Journal the freeze and when it took effect. If E7 enabled Actions, disable it again and confirm that the last command prints `false`:
 
 ```bash
 gh api --hostname "$TARGET_HOST" -H "X-GitHub-Api-Version: $TARGET_GH_API_VERSION" \
@@ -819,21 +958,26 @@ Following the integration change list, point developer remotes, CI, deployment c
 
 ### X7. Port the target-only changes (only after cutover)
 
-List the commits that the target branches gained after publication. The list leaves out everything reachable from either published baseline commit, so a merge between the two branches does not list a baseline as target work:
+List the commits that the mapped target branches gained after publication. Use the **recorded normalized mapping** for destinations and the **published manifest's `target_refs`** to exclude everything reachable from any baseline tip, including internal nodes. This works unchanged with either manifest schema. Stop and reconcile a missing branch, missing baseline object or rewritten branch with the owner before proceeding.
 
 ```bash
 : "${ROLLBACK_MIRROR:?set to the X4 mirror}"
+check_manifest_mapping  # Restore D1's helper in a new shell.
 TARGET_ONLY="$RUN_DIR/reports/rollback-target-only-$ATTEMPT.txt"
-target_only() {
-  printf '# %s -> %s\n' "$1" "$2"
-  jq -er '.target_refs[] | "^" + .' "$MANIFEST" |
-    git --git-dir="$ROLLBACK_MIRROR" log --stdin --reverse --format='%H %s' "refs/heads/$1"
-}
-{ target_only "$BASE_BRANCH" "$BASE_REF"; target_only "$DEV_BRANCH" "$DEV_REF"; } > "$TARGET_ONLY"
+excludes="$RUN_DIR/reports/rollback-excludes-$ATTEMPT.txt"
+jq -er '.target_refs[] | "^" + .' "$MANIFEST" | LC_ALL=C sort -u > "$excludes"
+jq -er '.mappings[] | [.target,.source_ref] | @tsv' "$BRANCHES_FILE" |
+  while IFS=$'\t' read -r branch source_ref; do
+    head="refs/heads/$branch"
+    baseline=$(jq -er --arg ref "$head" '.target_refs[$ref]' "$MANIFEST")
+    git --git-dir="$ROLLBACK_MIRROR" merge-base --is-ancestor "$baseline" "$head" || exit 1
+    printf '# %s -> %s\n' "$head" "$source_ref"
+    git --git-dir="$ROLLBACK_MIRROR" log --stdin --reverse --topo-order --format='%H %s' "$head" < "$excludes"
+  done > "$TARGET_ONLY"
 touch "$RUN_DIR/rollback-commit-map.txt"
 ```
 
-Each section of the list starts with the target branch and the source ref its changes go back to. A commit listed under both branches reached the second one through a merge between them; port it once, to the ref its owner chooses, and record how the merge is handled. Branches and tags created on the target after cutover also hold target-only work; the X4 ref list shows them, and their owners decide where each one goes.
+Each section starts with a target branch and its source ref. Shared commits can appear under several heads; review and port the change once per required source destination and document how merges and aliases are handled. Compare with the complete X4 inventory; for extra heads or tags, obtain an owner destination and append a `#` section with `git --git-dir="$ROLLBACK_MIRROR" log --stdin --reverse --topo-order --format='%H %s' "$extra_ref^{commit}" < "$excludes"` for each reviewed commit-bearing ref. Record separate dispositions for non-commit refs or deleted branches; do not silently drop work.
 
 The change owners port each listed commit to its source ref with reviewed patches or cherry-picks, in their own clones and through the source's normal review. If the source ref is not a writable branch, such as a tag, the source owner names the destination branch. If C2 used cleaned trees, a commit's diff can touch content that the source holds differently, so review each one. Never force-push target work to the source, and never merge the synthetic baseline into it.
 
@@ -924,7 +1068,7 @@ Resume at the failed step only when the blocker is cleared. A changed target or 
 | Observed state | What to do |
 |---|---|
 | Clone or capture interrupted | Check which directories are complete, validate their refs and objects, and confirm the source is still frozen. Keep the failed attempt and use a new path; never delete or change the backup. |
-| Construction refs exist without a valid manifest | Stop and record the refs. Remove them with [C4](#c4-rebuild-only-if-the-owners-approve-a-new-baseline) and rebuild in a new attempt; never overwrite the refs or reconstruct a manifest or approval from partial output. |
+| Construction refs exist without a valid manifest, or the manifest exists without matching refs | Stop and record both states. Preserve the mirror and follow [C4](#c4-rebuild-only-if-the-owners-approve-a-new-baseline) in a new attempt; never overwrite the refs or reconstruct a manifest or approval from partial output. |
 | Source tips changed after approval | Stop. Capture and approve a new baseline in a new attempt; the old manifest cannot be reused. If publication already happened, reconcile the published state first. |
 | Publication error or lost connection | Read the target refs and compare them with the manifest, then follow the matching row below. Until a read succeeds, the outcome is unknown. |
 | After a publication error, the target has no refs | LFS objects may already be uploaded. Run the preflight again and get retry approval. |
@@ -958,6 +1102,7 @@ Paths are relative to the run directory, and `<attempt>` is the `ATTEMPT` number
 | Path | Written in | Contents | Used in |
 |---|---|---|---|
 | `inputs.json` | S2 (template), S3 | The migration inputs; see the [field reference](#inputsjson-fields). | S4 and every later step |
+| `reports/branches-<attempt>.json` | S4 | Normalized `{default,mappings:[{target,source_ref}]}`; keep the run's approved mapping for handoff. | A9, B8–C3, D1, E3, E8, X7 |
 | `config-exceptions.json` | S2 (template), E4 | Manual configuration evidence. | E5 |
 | `state.json` | S2, then every stage | The checkpoint; see the [keys](#statejson-keys). | R2, every handoff |
 | `journal.jsonl` | Every step, through `journal.py` | One event per line; see the [events](#journal-events). | R2, audit |
@@ -966,42 +1111,46 @@ Paths are relative to the run directory, and `<attempt>` is the `ATTEMPT` number
 | `source-identity.json` | A4 | The source's `id`, `full_name`, `html_url`, `clone_url`, `ssh_url`, `archived`, `visibility` and `default_branch`, from the API. | A5, A7 (`SOURCE_URL`) |
 | `target-identity.json` | A4, again after A6 | The same fields for the target. | A5, A7 (`TARGET_URL`) |
 | `target-actions-before.json` | A8 | The target's Actions permissions before A8 disabled them. | E7 |
-| `reports/target-rules-<attempt>.txt` | A9 | The active rules for both branch names. | A10 |
+| `reports/target-rules-<attempt>.txt` | A9, repeated after E3 | Effective rules labeled by target branch. | A10, E4 |
 | `source-archive-backup.git/` | B2 | The local source mirror, never modified; it is not by itself a durable off-host backup. | B3 to B7; optional retained backup |
 | `source-construction.git/` | B2 | The construction mirror, where `build` adds `refs/migration/*`. | B8 to D3 |
 | `source-original-commit-oids.txt` | B2 | Every source commit ID, taken from the backup. | D4 (`--source-commits`) |
 | `reports/source-refs-<attempt>.txt`, `reports/source-pull-refs-<attempt>.txt`, `reports/source-backup-refs-<attempt>.txt` | B3 | The source's refs and pull-request refs, and the backup's refs. | Owner review (technical guide §5) |
 | `reports/source-lfs-files-<attempt>.txt` | B4 | LFS files across the archive's history. | B5 |
 | `reports/source-size-<attempt>.txt`, `reports/source-blobs-<attempt>.txt` | B7 | The archive's size and largest blobs. | B11, E8 |
-| `reports/inspect-<attempt>.txt` | B8 | The `KEY=VALUE` tip inspection (technical guide §6.3). | B9, C1 |
-| `reports/selected-blobs-<attempt>.txt`, `reports/selected-trees-<attempt>.txt`, `reports/selected-object-size-<attempt>.txt` | B10 | The largest blobs, full listings of the selected trees, and their reachable Git object bytes without old commit ancestry. | B11, C1 |
-| `lean-baseline-manifest.json` | C2 | The baseline manifest. | C3, D1 to D4 |
+| `reports/inspect-<attempt>.json`, `reports/plan-draft-<attempt>.json` | B8, B9 | Original read-only graph inspection and separate candidate with proposed per-node tree edits. | B10, B11, C1 |
+| `reports/selected-tree-ids-<attempt>.txt`, `reports/selected-blobs-<attempt>.txt`, `reports/selected-trees-<attempt>.txt`, `reports/selected-object-size-<attempt>.txt` | B10 | Distinct approved tree IDs, largest blobs, tree listings and their combined Git object bytes without old ancestry. | B11, C1 |
+| `reports/approved-plan-<attempt>.json` | C1 | Immutable exact plan, identified by path and hash in the approval. | C2, C3, handoff |
+| `lean-baseline-manifest.json` (numbered on rebuild), `reports/expected-graph-<attempt>.txt`, `reports/constructed-graph-<attempt>.txt` | C2, C3 | Manifest and expected/actual reachable commits with their trees and parents. | D1–D4, E3, E8, X7 |
+| `reports/push-pack-bytes-<attempt>.txt` | D1 | Empty-target pack estimate from the manifest tips. | D2 |
 | `target-verification-<attempt>.git/` | D4 | A fresh mirror of the published target. | D4 |
 | `reports/verify-<attempt>.json` | D4 | The verification report (technical guide §10.1). | E9 |
 | `reports/parity-<attempt>.json` | E5 | The parity report (technical guide §9). | E8, E9 |
+| `reports/target-size-<attempt>.txt`, `reports/target-blobs-<attempt>.txt`, `reports/size-acceptance-<attempt>.json`, `acceptance-<attempt>-<n>/` | E8 | Measurements of the fresh D4 mirror, the §15 byte/percentage comparison (or evidence for the agreed metric) and disposable clones for per-branch checks. | E8, E9 |
 | `target-rollback-<attempt>.git/` | X4 | A mirror of the target before the rollback changed anything. | X7, rollback artifact set |
 | `reports/rollback-target-refs-<attempt>.txt`, `reports/rollback-target-identity-<attempt>.json` | X4 | The target's refs and identity at the start of the rollback. | X7, X9, X10 |
 | `reports/rollback-target-lfs-files-<attempt>.txt` | X4 | LFS files across the target's history, including any added after cutover. | X4, rollback artifact set |
 | `reports/rollback-parity-<attempt>.json` | X4 (only if E3 ran) | How the target's configuration differed from the source's at the start of the rollback. | Rollback artifact set |
-| `reports/rollback-target-only-<attempt>.txt` | X7 | The commits the target branches gained after publication. | X7, X8 |
+| `reports/rollback-excludes-<attempt>.txt`, `reports/rollback-target-only-<attempt>.txt` | X7 | Published tip exclusions and commits the target branches gained after publication. | X7, X8 |
 | `rollback-commit-map.txt` | X7 | One line per ported commit: target commit, new source commit and source ref. | X8, X11 |
 | `source-rollback-<attempt>.git/` | X8 | A fresh mirror of the source after porting. | X8 |
 | `reports/rollback-unmapped-<attempt>.txt` | X8 | Target-only commits the commit map does not cover. | X8, X11 |
 
 ### `inputs.json` fields
 
-Start from the [template](../.github/skills/clean-cut-migration/templates/inputs.json); its defaults suit a rehearsal. S4 runs [`check-inputs.jq`](scripts/check-inputs.jq), which lists every field that still needs a value. Runs opened with the v1 template keep it, with `main` and `maintenance` in place of `base` and `development`.
+Start from the [template](../.github/skills/clean-cut-migration/templates/inputs.json); its non-branch defaults suit a rehearsal. Use the S3 v3 branch shape for new runs. S4 runs [`check-inputs.jq`](scripts/check-inputs.jq), which lists fields that still need a value. Never rewrite recorded v1 (`main`/`maintenance`) or v2 (`base`/`development`) inputs to resume a run.
 
 | Field | Value | Used in |
 |---|---|---|
-| `schema` | `clean-cut-migration-inputs/v2`, as copied. | S4 |
+| `schema` | `clean-cut-migration-inputs/v3` for new runs. | S4 |
 | `mode` | `rehearsal` (default) or `production`. | Every gate |
 | `source.host`, `target.host` | Host name only, such as `github.com` or `example.ghe.com`, with no scheme, path, port or credentials. | Every stage |
 | `source.repository`, `target.repository` | `OWNER/REPO`. The same name on two hosts is valid; the same repository on both sides is not. | Every stage |
 | `target.create_if_missing` | `true` to create a missing target. Default `false`. | A5, A6 |
 | `target.visibility` | `private` (default), `internal` or `public`: the visibility of a new target, and the expected visibility of an existing one. | A6, A7 |
-| `branches.base`, `branches.development` | Target branch names, which have no defaults. `base` becomes the default branch. The names must differ, and neither may be a directory prefix of the other, such as `dev` and `dev/next`. | S4, then stages A to E |
-| `branches.source_base_ref`, `branches.source_development_ref` | Full source refs, such as `refs/heads/release/26A`, when they differ from `refs/heads/<branch>`; otherwise blank. Use branches or lightweight tags. `publish-baseline.sh` compares the advertised ref value, which for an annotated tag is the tag object, so an annotated tag always reports source drift. | S4, then stages B to D |
+| `branches.default` | Exact name of one mapped target. There is no implicit default; its position or ancestry does not matter. | S4, A9, C1, E2–E5 |
+| `branches.mappings[].target` | One or more distinct target branch names. No name may be a directory prefix of another (e.g. `dev` and `dev/next`); names must also work on the operator filesystem. | S4, stages A–E, X7 |
+| `branches.mappings[].source_ref` | Full `refs/heads/...` or lightweight `refs/tags/...` directly naming a commit. Omitted, null or blank selects `refs/heads/<target>`. Multiple targets may select one source tip. Not a raw OID, abbreviated ref, annotated tag or arbitrary revision. | S4, B8–D4, X7 |
 | `api_versions.source`, `api_versions.target` | GitHub REST API version for each host, default `2026-03-10`. Confirm that each host supports it. | S4, then stages A, D and E |
 | `operator` | The person running the migration. Becomes the `Migration-Operator` trailer and the manifest's `operator`. | C2 |
 | `approval_reference` | ID of the change record that authorizes the migration, such as `CHG-1234`. Becomes the `Migration-Approval` trailer and the manifest's `approval`. | C2 |
@@ -1021,7 +1170,7 @@ S2 writes `schema`, `run_id`, `phase` and `status`; add the other keys as the ru
 |---|---|
 | `schema`, `run_id` | `clean-cut-migration-state/v1` and the run ID. |
 | `mode`, `phase`, `status` | The run mode, the current phase and its status: `pending`, `in_progress`, `blocked` or `done`. |
-| `paths` | Absolute paths of the tooling checkout and the run directory, and of `inputs.json` or the exceptions file when an override puts them elsewhere. The other run files sit at the fixed paths in the [files table](#run-directory-files). |
+| `paths` | Absolute tooling, run, input and exceptions paths; record the selected mapping, mirrors, inspection, draft, approved plan and manifest paths, particularly across attempts. |
 | `tooling` | The tooling commit and the latest `reports/tooling-<attempt>.txt` from A3. |
 | `repositories` | Host, `OWNER/REPO`, numeric ID and canonical clone URL of the source and the target. |
 | `owners` | The freeze, backup, rollback and configuration owners. |
@@ -1050,7 +1199,10 @@ This is the checkpoint of a rehearsal run after D4, in which a second session re
   "status": "done",
   "paths": {
     "tooling": "/srv/migration/clean-cut-migration-tools",
-    "run_dir": "/srv/migration/clean-cut-migration-tools/gh-to-gh-propagation/.migration-runs/20260414T0930Z-rehearsal"
+    "run_dir": "/srv/migration/clean-cut-migration-tools/gh-to-gh-propagation/.migration-runs/20260414T0930Z-rehearsal",
+    "branches_file": "/srv/migration/clean-cut-migration-tools/gh-to-gh-propagation/.migration-runs/20260414T0930Z-rehearsal/reports/branches-1.json",
+    "approved_plan": "/srv/migration/clean-cut-migration-tools/gh-to-gh-propagation/.migration-runs/20260414T0930Z-rehearsal/reports/approved-plan-1.json",
+    "manifest": "/srv/migration/clean-cut-migration-tools/gh-to-gh-propagation/.migration-runs/20260414T0930Z-rehearsal/lean-baseline-manifest.json"
   },
   "tooling": {
     "commit": "4f2a9c1e7b3d5f6a8c0e2b4d6f8a1c3e5b7d9f0a",
@@ -1079,11 +1231,11 @@ This is the checkpoint of a rehearsal run after D4, in which a second session re
       "reason": "Source remains unarchived; owner declined the recommendation.",
       "evidence": "journal.jsonl B6 decision"
     },
-    "checks": ["CI build-and-test on both branches", "Staging deployment from the base branch"]
+    "checks": ["CI build-and-test on integration, stable and release/long-term", "Staging deployment from the approved default, stable"]
   },
   "approvals": [
     {"gate": "A5", "approver": "@target-owner", "scope": "Create example.ghe.com/octo-org/legacy-app-rehearsal as private and disable its Actions", "reference": "CHG-1234", "utc": "2026-04-14T10:05:00Z"},
-    {"gate": "C1", "approver": "@source-owner", "scope": "Build from reports/inspect-1.txt", "reference": "CHG-1234", "utc": "2026-04-14T11:40:00Z"},
+    {"gate": "C1", "approver": "@source-owner", "scope": "Build reports/approved-plan-1.json, hash 73b8d58956a6419b06f41379403a74d0546dd452, with the recorded identity, signing choice and size threshold", "reference": "CHG-1234", "utc": "2026-04-14T11:40:00Z"},
     {"gate": "D2", "approver": "@target-owner", "scope": "Publish lean-baseline-manifest.json to target ID 4821", "reference": "CHG-1234", "utc": "2026-04-14T13:55:00Z"}
   ],
   "blockers": [
@@ -1091,7 +1243,7 @@ This is the checkpoint of a rehearsal run after D4, in which a second session re
   ],
   "evidence": {
     "static": [
-      {"step": "B8", "report": "reports/inspect-1.txt", "exit_code": 0},
+      {"step": "B8", "report": "reports/inspect-1.json", "exit_code": 0},
       {"step": "D3", "report": "logs/D3-2-20260414T140512Z.log", "exit_code": 0},
       {"step": "D4", "report": "reports/verify-2.json", "exit_code": 0}
     ],

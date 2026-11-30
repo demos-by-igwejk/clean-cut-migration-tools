@@ -144,49 +144,30 @@ else
   esac
 fi
 
-jq -e '
-  .schema == "lean-baseline-manifest/v1" and
-  (.target_refs | type == "object" and length >= 1) and
-  (.baseline.construction_refs | type == "object") and
-  (.source.main.ref | type == "string") and (.source.main.commit | type == "string") and
-  (.source.maintenance.ref | type == "string") and
-  (.source.maintenance.commit | type == "string") and
-  (.signed | type == "boolean")' "$MANIFEST" >/dev/null || fail "invalid manifest: $MANIFEST"
+migration_python "$MIGRATION_SCRIPTS/baseline_graph.py" normalize --manifest "$MANIFEST" \
+  > "$TMP/graph.json" || fail "invalid manifest: $MANIFEST"
+MANIFEST="$TMP/graph.json"
 OBJECT_FORMAT=$(g rev-parse --show-object-format 2>/dev/null || printf 'sha1')
 [[ "$(jq -r '.object_format' "$MANIFEST")" == "$OBJECT_FORMAT" ]] ||
   fail "manifest object format does not match the construction repository"
 
 EXPECTED_REFS=$(jq -r '.target_refs | to_entries[] | "\(.value)\t\(.key)"' "$MANIFEST" | sort)
 OIDS=$(jq -r '.target_refs | [.[]] | unique[]' "$MANIFEST")
-MAIN_BRANCH=$(jq -r '.source.main.branch' "$MANIFEST")
-MAINT_BRANCH=$(jq -r '.source.maintenance.branch' "$MANIFEST")
-
-# Manifest, construction refs, commits, and trees must agree.
-while IFS=$'\t' read -r oid ref; do
-  [[ "$(g cat-file -t "$oid" 2>/dev/null || true)" == "commit" ]] || fail "$ref: $oid is not a local commit"
-done <<<"$EXPECTED_REFS"
+jq -r '.branches[] | [.source_ref, .source_commit] | @tsv' "$MANIFEST" | sort -u >"$TMP/source-refs"
+migration_python "$MIGRATION_SCRIPTS/baseline_graph.py" check-graph --construction \
+  --manifest "$MANIFEST" --git-dir "$GIT_DIR_ARG" || fail "manifest source or synthetic graph mismatch"
 while IFS=$'\t' read -r ref oid; do
   [[ "$(g rev-parse --verify --quiet "$ref" || true)" == "$oid" ]] ||
     fail "construction ref $ref does not match the manifest ($oid)"
 done < <(jq -r '.baseline.construction_refs | to_entries[] | "\(.key)\t\(.value)"' "$MANIFEST")
-for side in main maintenance; do
-  branch=$(jq -r --arg s "$side" '.source[$s].branch' "$MANIFEST")
-  commit=$(jq -r --arg s "$side" '.target_refs["refs/heads/" + .source[$s].branch]' "$MANIFEST")
-  tree=$(jq -r --arg s "$side" '.baseline[$s].tree' "$MANIFEST")
-  [[ "$(g rev-parse "$commit^{tree}")" == "$tree" ]] || fail "refs/heads/$branch tree mismatch"
-done
 log "Manifest, construction refs, and trees agree."
 
 check_source_refs() {
-  local side ref approved listing current
-  for side in main maintenance; do
-    ref=$(jq -r --arg s "$side" '.source[$s].ref' "$MANIFEST")
-    approved=$(jq -r --arg s "$side" '.source[$s].commit' "$MANIFEST")
-    listing=$(git ls-remote --refs "$SOURCE_URL" "$ref") || fail "cannot list source refs: $SOURCE_URL"
-    current=$(printf '%s\n' "$listing" | awk -F '\t' -v r="$ref" '$2 == r { print $1 }')
-    [[ "$current" == "$approved" ]] ||
-      fail "source drift: $ref is '${current:-missing}', manifest has $approved; rebuild and reapprove"
-  done
+  git ls-remote --refs "$SOURCE_URL" >"$TMP/source-live" || fail "cannot list source refs: $SOURCE_URL"
+  awk -F '\t' 'FILENAME == ARGV[1] { approved[$1]=$2; next }
+    $2 in approved && $1 == approved[$2] { delete approved[$2] }
+    END { for (ref in approved) { print "source drift: " ref " no longer at " approved[ref]; bad=1 }; exit bad }' \
+    "$TMP/source-refs" "$TMP/source-live" >&2 || fail "source refs changed; rebuild and reapprove"
   log "Source refs still match the approved commits."
 }
 check_source_refs
@@ -198,14 +179,14 @@ log "Target advertises no refs."
 PACK_BYTES=$(printf '%s\n' "$OIDS" | g pack-objects --revs --stdout -q | wc -c | tr -d ' ')
 ((PACK_BYTES <= MAX_PUSH_BYTES)) ||
   fail "estimated pack is $PACK_BYTES bytes (> $MAX_PUSH_BYTES); build approved cleaned trees that move large files to Git LFS or out of the repository"
-OVERSIZED=$(printf '%s\n' "$OIDS" | xargs git --git-dir="$GIT_DIR_ARG" rev-list --objects |
+OVERSIZED=$(printf '%s\n' "$OIDS" | g rev-list --objects --stdin |
   awk '{ print $1 }' | g cat-file --batch-check='%(objecttype) %(objectname) %(objectsize)' |
   awk '$1 == "blob" && $3 + 0 > 104857600 { print $2 " " $3 }')
 [[ -z "$OVERSIZED" ]] || fail "blobs above GitHub's 100 MiB file limit: $OVERSIZED"
 log "Estimated pack size: $PACK_BYTES bytes; no blob exceeds 100 MiB."
 
 LFS_DETECTED=0
-TREES=$(jq -r '[.baseline.main.tree, .baseline.maintenance.tree, .baseline.base.tree] | unique[]' "$MANIFEST")
+TREES=$(jq -r '[.nodes[].tree] | unique[]' "$MANIFEST")
 while IFS= read -r tree; do
   rc=0
   g grep -q -I -e 'filter=lfs' "$tree" -- ':(glob)**/.gitattributes' || rc=$?
@@ -217,7 +198,7 @@ case "$LFS_MODE" in
   no) ((LFS_DETECTED == 0)) || fail "LFS attributes found in the baseline trees; use --lfs auto or yes"
       LFS_USED=0 ;;
 esac
-for oid in $OIDS; do
+for oid in $TREES; do
   g cat-file -e "$oid:.lfsconfig" 2>/dev/null || continue
   RISKY=$(g config --blob "$oid:.lfsconfig" --list |
     awk -F '=' 'tolower($1) ~ /^lfs\.(url|pushurl|fetchinclude|fetchexclude)$/ ||
@@ -247,12 +228,12 @@ if ((API_CHECKS)); then
     fail "GitHub Actions on the target is '$ACTIONS_ENABLED'. Disable it until environments, secrets, and protections are verified, or pass --allow-actions-enabled with approval"
   fi
   RULE_TYPES=""
-  for branch in "$MAIN_BRANCH" "$MAINT_BRANCH"; do
+  while IFS= read -r branch; do
     encoded=$(jq -rn --arg v "$branch" '$v | @uri')
     types=$(api --paginate --slurp "repos/$TARGET_REPO/rules/branches/$encoded?per_page=100" |
       jq -r 'add // [] | .[].type') || fail "cannot read active rules for $branch"
     RULE_TYPES=$(printf '%s\n%s\n' "$RULE_TYPES" "$types" | awk 'NF' | sort -u)
-  done
+  done < <(jq -r '.branches[].target' "$MANIFEST")
   if printf '%s\n' "$RULE_TYPES" | grep -qx 'required_signatures' &&
     [[ "$(jq -r '.signed' "$MANIFEST")" != "true" ]]; then
     fail "an active rule requires signed commits but the baseline commits are unsigned; rebuild with --sign"
@@ -263,30 +244,34 @@ if ((API_CHECKS)); then
   log "API checks passed: target active, Actions enabled=$ACTIONS_ENABLED, rule types: ${RULE_TYPES:-none}."
 fi
 
-REFSPECS=()
-LEASES=()
-while IFS=$'\t' read -r oid ref; do
-  REFSPECS+=("$oid:$ref")
-  LEASES+=("--force-with-lease=$ref:")
-done <<<"$EXPECTED_REFS"
 if ((APPLY == 0)); then
-  log "DRY RUN: preflight passed; would push ${REFSPECS[*]} to $TARGET_URL. Re-run with --apply."
+  log "DRY RUN: preflight passed; would create the following refs on $TARGET_URL. Re-run with --apply."
+  printf '%s\n' "$EXPECTED_REFS"
   exit 0
 fi
 
 if ((LFS_USED)); then
-  LFS_REFS=()
-  while IFS= read -r ref; do LFS_REFS+=("$ref"); done < <(
-    jq -r '.baseline.construction_refs | keys[]' "$MANIFEST")
+  jq -er '.baseline.construction_refs | keys[]' "$MANIFEST" >"$TMP/lfs-refs"
   target_git -c lfs.url="$TARGET_LFS_URL" -c lfs.pushurl="$TARGET_LFS_URL" \
-    lfs push --all "$TARGET_URL" "${LFS_REFS[@]}" || fail "git lfs push failed"
+    lfs push --all "$TARGET_URL" --stdin <"$TMP/lfs-refs" || fail "git lfs push failed"
   log "LFS upload finished. Exit status 0 is not proof of upload; run verify-lean-repo.sh."
 fi
 check_source_refs
 TARGET_ADVERTISED=$(target_git ls-remote "$TARGET_URL") ||
   fail "cannot recheck target refs before publication; no Git push attempted"
 [[ -z "$TARGET_ADVERTISED" ]] || fail "target gained refs during publication; stop"
-target_git push --atomic --no-follow-tags "${LEASES[@]}" "$TARGET_URL" "${REFSPECS[@]}" ||
+# Git push has no --stdin. Supply explicit refspecs via a private, never-fetched
+# remote: without any fetch mapping --force-with-lease expects every ref absent.
+REMOTE=${TMP##*/}
+rc=0
+g config --get-regexp "^remote\\.$REMOTE\\." >/dev/null || rc=$?
+((rc == 1)) || fail "could not establish a fresh push-only remote"
+PUSH_CONFIG="$TMP/push.config"
+git config --file "$PUSH_CONFIG" "remote.$REMOTE.url" "$TARGET_URL"
+while IFS=$'\t' read -r oid ref; do
+  printf '\tpush = "%s:%s"\n' "$oid" "${ref//\"/\\\"}"
+done <<<"$EXPECTED_REFS" >>"$PUSH_CONFIG"
+target_git -c "include.path=$PUSH_CONFIG" push --atomic --no-follow-tags --force-with-lease "$REMOTE" ||
   fail "atomic push failed or its outcome is unknown; inspect target refs before retrying"
 ACTUAL_REFS=$(target_git ls-remote --refs "$TARGET_URL" | sort) ||
   fail "cannot verify target refs after push; inspect the target before retrying"

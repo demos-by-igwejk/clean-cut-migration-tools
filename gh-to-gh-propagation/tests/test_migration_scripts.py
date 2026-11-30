@@ -25,7 +25,7 @@ if os.name == "nt" and BASH:
     BASH = subprocess.run([BASH, "-c", 'cygpath -w "$BASH"'], check=True,
                           capture_output=True, encoding="utf-8").stdout.strip()
 REAL_GIT = shutil.which("git")
-EXAMPLE_BRANCHES = ("--main-branch", "main", "--maint-branch", "26A")
+LEGACY_BRANCHES = ("--main-branch", "stable", "--maint-branch", "integration")
 HAS_LFS = subprocess.run(["git", "lfs", "version"], capture_output=True).returncode == 0
 BASE_ENV = {
     **{k: v for k, v in os.environ.items() if not k.startswith("GIT_")},
@@ -91,7 +91,7 @@ def store_lfs(git_dir, content):
 class Repo:
     def __init__(self, path):
         self.path = Path(path)
-        run(["git", "init", "-q", "--bare", "-b", "main", self.path])
+        run(["git", "init", "-q", "--bare", "-b", "stable", self.path])
 
     def git(self, *args, input=None, check=True):
         return run(["git", f"--git-dir={self.path}", *args], input=input,
@@ -127,32 +127,32 @@ class Repo:
         return dict(line.split(" ") for line in out.splitlines() if line)
 
 
-def source_repo(root, relation="diverged", main_files=None, maint_files=None, base_files=None):
+def source_repo(root, relation="diverged", stable_files=None, integration_files=None, base_files=None):
     src = Repo(Path(root) / "source.git")
     old = src.commit({"README.md": "v0\n", "history-only.bin": "H" * 4096}, "old history")
     base_files = base_files or {"README.md": "base\n", "shared.txt": "shared\n"}
     base = src.commit(base_files, "base", old)
-    main_files = main_files or {**base_files, "main.txt": "main\n"}
-    maint_files = maint_files or {**base_files, "maint.txt": "26A\n"}
+    stable_files = stable_files or {**base_files, "stable.txt": "stable\n"}
+    integration_files = integration_files or {**base_files, "integration.txt": "integration\n"}
     if relation == "equal":
-        main = maint = base
+        stable = integration = base
     elif relation == "main-ancestor":
-        main, maint = base, src.commit(maint_files, "26A work", base)
+        stable, integration = base, src.commit(integration_files, "integration work", base)
     elif relation == "maint-ancestor":
-        main, maint = src.commit(main_files, "main work", base), base
+        stable, integration = src.commit(stable_files, "stable work", base), base
     elif relation == "diverged":
-        main = src.commit(main_files, "main work", base)
-        maint = src.commit(maint_files, "26A work", base)
+        stable = src.commit(stable_files, "stable work", base)
+        integration = src.commit(integration_files, "integration work", base)
     elif relation == "criss-cross":
         a = src.commit({"a": "1\n"}, "a", base)
         b = src.commit({"b": "1\n"}, "b", base)
-        main = src.commit({"a": "2\n", "b": "1\n"}, "merge b", a, b)
-        maint = src.commit({"a": "1\n", "b": "2\n"}, "merge a", b, a)
+        stable = src.commit({"a": "2\n", "b": "1\n"}, "merge b", a, b)
+        integration = src.commit({"a": "1\n", "b": "2\n"}, "merge a", b, a)
     elif relation == "no-merge-base":
-        main = src.commit(main_files, "main work", base)
-        maint = src.commit(maint_files, "unrelated root")
-    src.ref("refs/heads/main", main)
-    src.ref("refs/heads/26A", maint)
+        stable = src.commit(stable_files, "stable work", base)
+        integration = src.commit(integration_files, "unrelated root")
+    src.ref("refs/heads/stable", stable)
+    src.ref("refs/heads/integration", integration)
     return src
 
 
@@ -161,17 +161,17 @@ class GitTestCase(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="lean-tests-"))
         self.addCleanup(remove_tree, self.tmp)
 
-    def build(self, src, manifest=None, *extra, main=None, maint=None, branches=EXAMPLE_BRANCHES):
+    def build(self, src, manifest=None, *extra, stable=None, integration=None, branches=LEGACY_BRANCHES):
         manifest = manifest or self.tmp / "manifest.json"
         return script("build-baseline.sh", "build", "--git-dir", src.path,
-                      "--main-commit", main or src.rev("refs/heads/main"),
-                      "--maint-commit", maint or src.rev("refs/heads/26A"),
+                      "--main-commit", stable or src.rev("refs/heads/stable"),
+                      "--maint-commit", integration or src.rev("refs/heads/integration"),
                       "--approval", "CHG-1", "--operator", "tester",
                       "--manifest", manifest, *branches, *extra)
 
-    def publish(self, src, target, *extra, manifest=None, env=None, target_url=None):
+    def publish(self, src, target, *extra, manifest=None, env=None, target_url=None, source_url=None):
         return script("publish-baseline.sh", "--manifest", manifest or self.tmp / "manifest.json",
-                      "--git-dir", src.path, "--source-url", src.path,
+                      "--git-dir", src.path, "--source-url", source_url or src.path,
                       "--target-url", target_url or target.path.as_uri(), *extra, env=env)
 
     def mock_git(self, state, env=None):
@@ -221,7 +221,7 @@ class GitTestCase(unittest.TestCase):
 class RankBlobsTests(GitTestCase):
     def test_paths_with_spaces_and_limit(self):
         repo = Repo(self.tmp / "r.git")
-        repo.ref("refs/heads/main", repo.commit(
+        repo.ref("refs/heads/stable", repo.commit(
             {"dir with space/a b.txt": "A" * 300, " lead.txt": "L" * 200, "small": "s"}, "c"))
         result = script("rank-blobs.sh", "--git-dir", repo.path, "--limit", "2")
         self.assertEqual(result.returncode, 0, result.stderr)
@@ -231,12 +231,12 @@ class RankBlobsTests(GitTestCase):
 
     def test_selected_object_size_excludes_old_commit_ancestry(self):
         src = source_repo(self.tmp)
-        main = src.rev("refs/heads/main")
-        development = src.rev("refs/heads/26A")
-        merge_base = src.git("merge-base", main, development)
+        stable = src.rev("refs/heads/stable")
+        development = src.rev("refs/heads/integration")
+        merge_base = src.git("merge-base", stable, development)
         whole_history = int(src.git("rev-list", "--objects", "--all", "--disk-usage"))
         selected_trees = int(src.git("rev-list", "--objects", "--disk-usage", "--no-walk",
-                                     main, development, merge_base))
+                                     stable, development, merge_base))
         self.assertGreater(selected_trees, 0)
         self.assertLess(selected_trees, whole_history)
 
@@ -245,17 +245,17 @@ class BuildBaselineTests(GitTestCase):
     @unittest.skipUnless(os.name == "nt", "Windows filesystem constraint")
     def test_windows_ref_collisions_fail_before_construction(self):
         src = source_repo(self.tmp)
-        for base, development in [("main", "Main"), ("aux", "dev"), ("Dev", "dev/next")]:
+        for base, development in [("stable", "Stable"), ("aux", "dev"), ("Dev", "dev/next")]:
             with self.subTest(base=base, development=development):
                 result = self.build(src, branches=(
                     "--base-branch", base, "--development-branch", development,
-                    "--main-ref", "refs/heads/main", "--maint-ref", "refs/heads/26A"))
+                    "--main-ref", "refs/heads/stable", "--maint-ref", "refs/heads/integration"))
                 self.assertEqual(result.returncode, 1, result.stderr)
                 self.assertIn("Windows", result.stderr)
                 self.assertFalse(any(ref.startswith("refs/migration/") for ref in src.refs()))
 
     def inspect(self, src):
-        result = script("build-baseline.sh", "inspect", "--git-dir", src.path, *EXAMPLE_BRANCHES)
+        result = script("build-baseline.sh", "inspect", "--git-dir", src.path, *LEGACY_BRANCHES)
         values = dict(line.split("=", 1) for line in result.stdout.splitlines() if "=" in line)
         return result, values
 
@@ -278,17 +278,17 @@ class BuildBaselineTests(GitTestCase):
                     continue
                 manifest = json.loads((self.tmp / "manifest.json").read_text())
                 self.assertEqual(manifest["baseline"]["commit_count"], count)
-                main, maint = (manifest["target_refs"][r] for r in ("refs/heads/main", "refs/heads/26A"))
-                self.assertEqual(src.rev(main + "^{tree}"), src.rev("refs/heads/main^{tree}"))
-                self.assertEqual(src.rev(maint + "^{tree}"), src.rev("refs/heads/26A^{tree}"))
-                self.assertEqual(int(src.git("rev-list", "--count", main, maint)), count)
-                self.assertIn("Source-Commit: " + src.rev("refs/heads/main"),
-                              src.git("show", "-s", "--format=%B", main))
+                stable, integration = (manifest["target_refs"][r] for r in ("refs/heads/stable", "refs/heads/integration"))
+                self.assertEqual(src.rev(stable + "^{tree}"), src.rev("refs/heads/stable^{tree}"))
+                self.assertEqual(src.rev(integration + "^{tree}"), src.rev("refs/heads/integration^{tree}"))
+                self.assertEqual(int(src.git("rev-list", "--count", stable, integration)), count)
+                self.assertIn("Source-Commit: " + src.rev("refs/heads/stable"),
+                              src.git("show", "-s", "--format=%B", stable))
 
     def test_explicit_nonconflicting_names_required_before_construction(self):
         src = source_repo(self.tmp)
         for command in ("inspect", "build"):
-            for args in [(), ("--base-branch", "trunk"), (*EXAMPLE_BRANCHES, "--base-branch", "trunk"),
+            for args in [(), ("--base-branch", "trunk"), (*LEGACY_BRANCHES, "--base-branch", "trunk"),
                          ("--base-branch", "a", "--development-branch", "a/b"),
                          ("--base-branch", "a", "--development-branch", "a"),
                          ("--base-branch", "", "--development-branch", "a")]:
@@ -299,7 +299,7 @@ class BuildBaselineTests(GitTestCase):
 
     def test_drift_shallow_and_no_clobber(self):
         src = source_repo(self.tmp)
-        drift = self.build(src, None, main=src.rev("refs/heads/26A"))
+        drift = self.build(src, None, stable=src.rev("refs/heads/integration"))
         self.assertEqual(drift.returncode, 1)
         self.assertIn("drift", drift.stderr)
         self.assertEqual(self.build(src).returncode, 0)
@@ -311,20 +311,20 @@ class BuildBaselineTests(GitTestCase):
         self.assertEqual((self.tmp / "manifest.json").read_text(), manifest)
         shallow = self.tmp / "shallow.git"
         run(["git", "clone", "-q", "--bare", "--depth", "1", src.path.as_uri(), shallow])
-        result = script("build-baseline.sh", "inspect", "--git-dir", shallow, *EXAMPLE_BRANCHES)
+        result = script("build-baseline.sh", "inspect", "--git-dir", shallow, *LEGACY_BRANCHES)
         self.assertEqual(result.returncode, 1)
         self.assertIn("shallow", result.stderr)
 
     def test_replacement_refs_do_not_change_tree(self):
         src = source_repo(self.tmp)
-        main = src.rev("refs/heads/main")
+        stable = src.rev("refs/heads/stable")
         fake = src.commit({"replaced.txt": "replacement\n"}, "replacement")
-        src.git("replace", main, fake)
+        src.git("replace", stable, fake)
         self.assertEqual(self.build(src).returncode, 0)
         manifest = json.loads((self.tmp / "manifest.json").read_text())
         self.assertEqual(manifest["baseline"]["main"]["tree"],
                          run(["git", f"--git-dir={src.path}", "--no-replace-objects",
-                              "rev-parse", main + "^{tree}"]).stdout.strip())
+                              "rev-parse", stable + "^{tree}"]).stdout.strip())
 
     def test_tree_override_is_recorded(self):
         src = source_repo(self.tmp)
@@ -349,7 +349,7 @@ class BuildBaselineTests(GitTestCase):
         signers = self.tmp / "allowed"
         signers.write_bytes(("fixture@example.invalid " + (self.tmp / "key.pub").read_text()).encode("utf-8"))
         src.git("-c", f"gpg.ssh.allowedSignersFile={signers}", "verify-commit",
-                manifest["target_refs"]["refs/heads/main"])
+                manifest["target_refs"]["refs/heads/stable"])
 
 
 class PublishTests(GitTestCase):
@@ -387,7 +387,7 @@ class PublishTests(GitTestCase):
                                             "oid": base}})
         result = self.publish(src, target, "--no-api-checks", "--apply", env=env)
         self.assertEqual(result.returncode, 1, result.stdout)
-        self.assertEqual(target.refs(), {"refs/heads/main": base})
+        self.assertEqual(target.refs(), {"refs/heads/stable": base})
 
     def test_dry_run_then_atomic_apply(self):
         src = source_repo(self.tmp)
@@ -410,7 +410,7 @@ class PublishTests(GitTestCase):
         self.assertEqual(self.build(src).returncode, 0)
         target = Repo(self.tmp / "target.git")
         hook = target.path / "hooks" / "update"
-        hook.write_bytes(b'#!/bin/sh\n[ "$1" = "refs/heads/26A" ] && exit 1\nexit 0\n')
+        hook.write_bytes(b'#!/bin/sh\n[ "$1" = "refs/heads/integration" ] && exit 1\nexit 0\n')
         hook.chmod(0o755)
         result = self.publish(src, target, "--no-api-checks", "--apply")
         self.assertEqual(result.returncode, 1)
@@ -423,7 +423,7 @@ class PublishTests(GitTestCase):
         small = self.publish(src, target, "--no-api-checks", "--max-push-bytes", "10")
         self.assertEqual(small.returncode, 1)
         self.assertIn("estimated pack", small.stderr)
-        src.ref("refs/heads/main", src.commit({"new": "x\n"}, "drift", src.rev("refs/heads/main")))
+        src.ref("refs/heads/stable", src.commit({"new": "x\n"}, "drift", src.rev("refs/heads/stable")))
         drift = self.publish(src, target, "--no-api-checks")
         self.assertEqual(drift.returncode, 1)
         self.assertIn("source drift", drift.stderr)
@@ -472,7 +472,7 @@ def repo_record(host, name, **overrides):
         "repo": {"html_url": f"https://{host}/{name}", "full_name": name, "archived": False,
                  "clone_url": f"https://{host}/{name}.git",
                  "ssh_url": f"git@{host}:{name}.git",
-                 "visibility": "private", "default_branch": "main", "description": "fixture",
+                 "visibility": "private", "default_branch": "stable", "description": "fixture",
                  "homepage": "", "has_issues": True, "has_projects": False, "has_wiki": False,
                  "has_discussions": False, "allow_merge_commit": True, "allow_squash_merge": True,
                  "allow_rebase_merge": False, "allow_auto_merge": False,
@@ -502,11 +502,198 @@ def two_hosts(source=None, target=None):
     }}
 
 
+class BranchGraphTests(GitTestCase, MockGhMixin):
+    def inspect_graph(self, src, names, default):
+        selection = self.tmp / "selected branches.json"
+        selection.write_text(json.dumps({"default": default, "mappings": [
+            {"target": t, "source_ref": "refs/heads/" + s} for t, s in names]}))
+        self.args = ("--git-dir", src.path, "--branches-file", selection)
+        result = script("build-baseline.sh", "inspect", *self.args)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return json.loads(result.stdout)
+
+    def build_graph(self, plan, *extra, manifest=None):
+        path = self.tmp / "approved plan.json"
+        path.write_text(json.dumps(plan))
+        return script("build-baseline.sh", "build", *self.args, "--approved-plan", path,
+                      "--approval", "CHG-graph", "--operator", "tester",
+                      "--manifest", manifest or self.tmp / "manifest.json", *extra)
+
+    def test_one_branch_approved_tree_and_frozen_source(self):
+        src = source_repo(self.tmp)
+        plan = self.inspect_graph(src, [("release/long-term", "integration")], "release/long-term")
+        tip = src.rev("refs/heads/integration")
+        self.assertEqual(set(plan["nodes"]), {tip})
+        self.assertEqual(plan["nodes"][tip]["parents"], [])
+        cleaned = src.tree({"README": "approved\n"})
+        plan["nodes"][tip]["tree"] = cleaned
+        src.ref("refs/heads/integration", src.rev("refs/heads/stable"))
+        failed = self.build_graph(plan)
+        self.assertNotEqual(failed.returncode, 0)
+        self.assertIn("drift", failed.stderr)
+        self.assertFalse((self.tmp / "manifest.json").exists())
+        src.ref("refs/heads/integration", tip)
+        built = self.build_graph(plan)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        target = Repo(self.tmp / "target.git")
+        result = self.publish(src, target, "--no-api-checks", "--apply")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(target.rev("release/long-term^{tree}"), cleaned)
+        result = self.verify(self.mirror(target), "--source-commits", self.source_commits(src))
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_criss_cross_separate_root_and_bridging_merge_end_to_end(self):
+        src = source_repo(self.tmp, relation="criss-cross")
+        a, b = src.rev("stable^1"), src.rev("stable^2")
+        first, second, base = src.rev("stable"), src.rev("integration"), src.rev("stable^1^1")
+        orphan = src.commit({"unrelated": "standalone\n"}, "independent")
+        bridge = src.commit({"join": "approved source merge\n"}, "bridge", first, orphan)
+        src.ref("refs/heads/orphan", orphan)
+        src.ref("refs/heads/bridge", bridge)
+        names = [("stable", "stable"), ("support/stable", "stable"), ("integration", "integration"),
+                 ("delivery/combined", "bridge"), ("docs/handbook", "orphan")]
+        plan = self.inspect_graph(src, names, "docs/handbook")
+        expected = {base: [], orphan: [], a: [base], b: [base],
+                    first: sorted([a, b]), second: sorted([a, b]), bridge: sorted([first, orphan])}
+        self.assertEqual({k: n["parents"] for k, n in plan["nodes"].items()}, expected)
+        # A fabricated common root must be rejected even when every approved tip matches.
+        plan["nodes"][orphan]["parents"] = [base]
+        self.assertNotEqual(self.build_graph(plan).returncode, 0)
+        self.assertFalse(any(r.startswith("refs/migration/") for r in src.refs()))
+        plan["nodes"][orphan]["parents"] = []
+        built = self.build_graph(plan)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        manifest_path = self.tmp / "manifest.json"
+        manifest = json.loads(manifest_path.read_text())
+        self.assertEqual(manifest["default_branch"], "docs/handbook")
+        nodes = manifest["nodes"]
+        refs = manifest["target_refs"]
+        self.assertEqual(refs["refs/heads/stable"], refs["refs/heads/support/stable"])
+        self.assertEqual(set(src.git("merge-base", "--all", nodes[first]["commit"], nodes[second]["commit"]).splitlines()),
+                         {nodes[a]["commit"], nodes[b]["commit"]})
+        unrelated = run(["git", f"--git-dir={src.path}", "merge-base", "--all",
+                         nodes[orphan]["commit"], nodes[first]["commit"]], check=False)
+        self.assertEqual((unrelated.returncode, unrelated.stdout), (1, ""))
+        target = Repo(self.tmp / "target.git")
+        # A live source can drift independently of the frozen construction mirror.
+        live = Repo(self.tmp / "live.git")
+        src.git("push", "-q", live.path.as_uri(), "refs/heads/*:refs/heads/*")
+        live.ref("refs/heads/orphan", first)
+        drift = self.publish(src, target, "--no-api-checks", "--apply", source_url=live.path.as_uri())
+        self.assertNotEqual(drift.returncode, 0)
+        self.assertIn("source drift: refs/heads/orphan", drift.stderr)
+        self.assertEqual(target.refs(), {})
+        # One denied ref rejects the *whole* atomic transaction, even for an unrelated root.
+        hook = target.path / "hooks" / "update"
+        hook.write_bytes(b'#!/bin/sh\n[ "$1" != "refs/heads/docs/handbook" ]\n')
+        hook.chmod(0o755)
+        result = self.publish(src, target, "--no-api-checks", "--apply")
+        self.assertEqual(result.returncode, 1)
+        self.assertEqual(target.refs(), {})
+        hook.unlink()
+        url = "https://tgt.example/org/lean.git"
+        record = repo_record("tgt.example", "org/lean", branch_rules={"docs/handbook": [{"type": "pull_request"}]})
+        env = self.mock_env({"hosts": {"tgt.example": {"repos": {"org/lean": record}}}})
+        env = self.mock_git({"transports": {url: target.path.as_uri()}}, env)
+        result = self.publish(src, target, "--target-host", "tgt.example", "--target-repo",
+                              "org/lean", "--apply", env=env, target_url=url)
+        self.assertIn("active branch rules", result.stderr)
+        self.assertEqual(target.refs(), {})
+        result = self.publish(src, target, "--target-host", "tgt.example", "--target-repo",
+                              "org/lean", "--rules-reviewed", "--apply", env=env, target_url=url)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(target.refs(), refs)
+        mirror, source_commits = self.mirror(target), self.source_commits(src)
+        result = self.verify(mirror, "--source-commits", source_commits)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        nodes[bridge]["parents"] = [first]
+        manifest_path.write_text(json.dumps(manifest))
+        result = self.verify(mirror, "--source-commits", source_commits)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("FAIL   graph", result.stdout)
+
+    def test_new_mapping_rejects_all_name_collisions(self):
+        src = source_repo(self.tmp)
+        mappings = self.tmp / "mappings.json"
+        pairs = [("a", "a"), ("a", "a/b"), ("a", "bad..ref")]
+        if os.name == "nt":
+            pairs += [("ok", "NUL"), ("dev", "Dev/next"), ("dev", "DEV")]
+        for a, b in pairs:
+            with self.subTest(a=a, b=b):
+                mappings.write_text(json.dumps({"default": a, "mappings": [
+                    {"target": t, "source_ref": "refs/heads/stable"} for t in (a, b)]}))
+                result = script("build-baseline.sh", "inspect", "--git-dir", src.path, "--branches-file", mappings)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertTrue(result.stderr)
+
+    def test_missing_source_parent_is_an_error_not_an_independent_root(self):
+        src = source_repo(self.tmp)
+        base = src.rev("stable^1")
+        missing = src.path / "objects" / base[:2] / base[2:]
+        missing.chmod(stat.S_IREAD | stat.S_IWRITE)
+        missing.unlink()
+        mapping = self.tmp / "mapping.json"
+        mapping.write_text(json.dumps({"default": "stable", "mappings": [{"target": "stable"}, {"target": "integration"}]}))
+        result = script("build-baseline.sh", "inspect", "--git-dir", src.path, "--branches-file", mapping)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.stdout.strip(), "")
+
+    @unittest.skipUnless(shutil.which("ssh-keygen"), "ssh-keygen not available")
+    def test_graph_signs_interior_snapshots_and_creates_refs_only_once(self):
+        src = source_repo(self.tmp)
+        plan = self.inspect_graph(src, [("stable", "stable"), ("integration", "integration")], "integration")
+        key = self.tmp / "key"
+        run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key])
+        src.git("config", "gpg.format", "ssh")
+        signers = self.tmp / "allowed"
+        signers.write_bytes(("fixture@example.invalid " + (self.tmp / "key.pub").read_text()).encode())
+        built = self.build_graph(plan, "--signing-key", key)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        path = self.tmp / "manifest.json"
+        original = path.read_bytes()
+        manifest = json.loads(original)
+        self.assertTrue(manifest["signed"])
+        for node in manifest["nodes"].values():
+            src.git("-c", f"gpg.ssh.allowedSignersFile={signers}", "verify-commit", node["commit"])
+        refs = src.refs()
+        self.assertNotEqual(self.build_graph(plan).returncode, 0)
+        self.assertEqual(path.read_bytes(), original)
+        retry = self.tmp / "other.json"
+        self.assertNotEqual(self.build_graph(plan, manifest=retry).returncode, 0)
+        self.assertFalse(retry.exists())
+        self.assertEqual(src.refs(), refs)
+
+    @unittest.skipUnless(HAS_LFS, "git-lfs not installed")
+    def test_lfs_only_in_one_of_several_merge_bases(self):
+        src = source_repo(self.tmp, relation="criss-cross")
+        plan = self.inspect_graph(src, [("stable", "stable"), ("integration", "integration")], "integration")
+        content = "payload retained only by one best merge base\n"
+        oid, pointer = lfs_pointer(content)
+        tree = src.tree({".gitattributes": "*.bin filter=lfs diff=lfs merge=lfs -text\n", "a.bin": pointer})
+        plan["nodes"][src.rev("stable^2")]["tree"] = tree
+        store_lfs(src.path, content)
+        built = self.build_graph(plan)
+        self.assertEqual(built.returncode, 0, built.stderr)
+        target = Repo(self.tmp / "target.git")
+        refused = self.publish(src, target, "--no-api-checks", "--lfs", "no", "--apply")
+        self.assertIn("LFS attributes found", refused.stderr)
+        self.assertFalse(target.refs())
+        applied = self.publish(src, target, "--no-api-checks", "--apply")
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        payload = target.path / "lfs" / "objects" / oid[:2] / oid[2:4] / oid
+        self.assertEqual(payload.read_bytes(), content.encode())
+        payload.unlink()
+        result = self.verify(self.mirror(target), "--source-commits", self.source_commits(src),
+                             "--lfs-url", target.path.as_uri())
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("FAIL   lfs-fsck.", result.stdout)
+
+
 class PublishApiTests(GitTestCase, MockGhMixin):
     def test_mapped_branch_rule_block_then_review_publish_and_verify(self):
         src = source_repo(self.tmp)
         args = ("--base-branch", "BASE", "--development-branch", "dev/next",
-                "--main-ref", "refs/heads/main", "--maint-ref", "refs/heads/26A")
+                "--main-ref", "refs/heads/stable", "--maint-ref", "refs/heads/integration")
         result = script("build-baseline.sh", "inspect", "--git-dir", src.path, *args)
         self.assertEqual(result.returncode, 0, result.stderr)
         built = self.build(src, branches=args)
@@ -593,14 +780,14 @@ class PublishApiTests(GitTestCase, MockGhMixin):
         enabled = self.run_checks(repo_record("tgt.example", "org/lean", actions_enabled=True))
         self.assertEqual(enabled.returncode, 1)
         self.assertIn("GitHub Actions", enabled.stderr)
-        rules = {"main": [{"type": "pull_request"}], "26A": [{"type": "required_signatures"}]}
+        rules = {"stable": [{"type": "pull_request"}], "integration": [{"type": "required_signatures"}]}
         ruled = repo_record("tgt.example", "org/lean", branch_rules=rules)
         remove_tree(self.tmp / "source.git"); remove_tree(self.tmp / "target.git")
         (self.tmp / "manifest.json").unlink()
         unsigned = self.run_checks(ruled, "--rules-reviewed")
         self.assertEqual(unsigned.returncode, 1)
         self.assertIn("signed", unsigned.stderr)
-        ruled["branch_rules"] = {"main": [{"type": "pull_request"}]}
+        ruled["branch_rules"] = {"stable": [{"type": "pull_request"}]}
         remove_tree(self.tmp / "target.git")
         self.assertEqual(self.run_checks(ruled).returncode, 1)
         remove_tree(self.tmp / "target.git")
@@ -619,7 +806,7 @@ class VerifyTests(GitTestCase):
         report = json.loads((self.tmp / "report.json").read_text())
         self.assertEqual(report["result"], "pass")
         self.assertEqual(self.verify(mirror).returncode, 3)
-        run(["git", f"--git-dir={mirror}", "update-ref", "refs/tags/v1", "refs/heads/main"])
+        run(["git", f"--git-dir={mirror}", "update-ref", "refs/tags/v1", "refs/heads/stable"])
         extra = self.verify(mirror, "--source-commits", self.source_commits(src))
         self.assertEqual(extra.returncode, 1)
         self.assertIn("ref-set", extra.stdout)
@@ -627,7 +814,7 @@ class VerifyTests(GitTestCase):
     def test_source_overlap_fails(self):
         src, target = self.published()
         src.git("push", "-q", target.path.as_uri(),
-                src.rev("refs/heads/main") + ":refs/heads/leak")
+                src.rev("refs/heads/stable") + ":refs/heads/leak")
         result = self.verify(self.mirror(target), "--source-commits", self.source_commits(src))
         self.assertEqual(result.returncode, 1)
         self.assertIn("FAIL   source-commits", result.stdout)
@@ -656,7 +843,7 @@ class LfsTests(GitTestCase):
         _, pointer = lfs_pointer(good)
         base = {".gitattributes": self.ATTRS, "asset.bin": pointer, **(base_extra or {})}
         src = source_repo(self.tmp, "diverged", base_files=base,
-                          maint_files={**base, "maint.txt": "26A\n", **(maint_extra or {})})
+                          integration_files={**base, "integration.txt": "integration\n", **(maint_extra or {})})
         store_lfs(src.path, good)
         return src, good
 
@@ -685,7 +872,7 @@ class LfsTests(GitTestCase):
         src, _ = self.lfs_source(maint_extra={"dev.bin": pointer})
         store_lfs(src.path, content)
         args = ("--base-branch", "trunk", "--development-branch", "dev/BASE",
-                "--main-ref", "refs/heads/main", "--maint-ref", "refs/heads/26A")
+                "--main-ref", "refs/heads/stable", "--maint-ref", "refs/heads/integration")
         built = self.build(src, branches=args)
         self.assertEqual(built.returncode, 0, built.stderr)
         target = Repo(self.tmp / "target.git")
@@ -719,7 +906,7 @@ class LfsTests(GitTestCase):
         content = "base-only payload\n"
         _, pointer = lfs_pointer(content)
         src = source_repo(self.tmp, base_files={".gitattributes": self.ATTRS, "old.bin": pointer},
-                          main_files={"main": "current\n"}, maint_files={"26A": "current\n"})
+                          stable_files={"stable": "current\n"}, integration_files={"integration": "current\n"})
         store_lfs(src.path, content)
         target = self.publish_lfs(src)
         result = self.verify_lfs(src, target)
@@ -735,7 +922,7 @@ class LfsTests(GitTestCase):
         result = self.verify_lfs(src, target)
         self.assertEqual(result.returncode, 1, result.stdout)
         manifest = json.loads((self.tmp / "manifest.json").read_text())
-        self.assertIn("FAIL   lfs-fsck." + manifest["target_refs"]["refs/heads/26A"], result.stdout)
+        self.assertIn("FAIL   lfs-fsck." + manifest["target_refs"]["refs/heads/integration"], result.stdout)
 
     def test_lfsconfig_cannot_redirect_verification(self):
         decoy = Repo(self.tmp / "decoy.git")

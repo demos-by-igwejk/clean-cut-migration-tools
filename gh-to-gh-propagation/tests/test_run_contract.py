@@ -14,10 +14,11 @@ from runtime import check_windows_refs
 
 class RunContractTests(unittest.TestCase):
     def test_windows_ref_names_reject_filesystem_collisions(self):
-        check_windows_refs(["refs/heads/main", "refs/heads/dev/next", "refs/migration/BASE"])
+        check_windows_refs(["refs/heads/stable", "refs/heads/dev/next", "refs/migration/BASE"])
         for refs in [
-            ["refs/heads/main", "refs/heads/Main"],
+            ["refs/heads/stable", "refs/heads/Stable"],
             ["refs/heads/DEV", "refs/heads/dev/next"],
+            ["refs/heads/Release/current", "refs/heads/release/long-term"],
             ["refs/heads/aux"],
             ["refs/heads/CON.txt"],
             ["refs/heads/trailing."],
@@ -77,6 +78,12 @@ $acl.AddAccessRule($rule)
             result = read(version, data)
             self.assertEqual(result.returncode, 0, result.stderr)
             self.assertEqual(json.loads(result.stdout), expected)
+            graph = subprocess.run(["jq", "-ec", "--arg", "layout", "graph", "-f", SCRIPTS / "branch-inputs.jq"],
+                                   input=json.dumps({"schema": f"clean-cut-migration-inputs/{version}",
+                                                     "branches": data}), text=True, capture_output=True)
+            self.assertEqual(json.loads(graph.stdout), {"default": "release/stable", "mappings": [
+                {"target": "release/stable", "source_ref": "refs/heads/old"},
+                {"target": "next", "source_ref": "refs/heads/next"}]})
         for data in [{}, {**branches, "development": ""}, {**branches, "source_base_ref": "HEAD"}]:
             self.assertNotEqual(read("v2", data).returncode, 0)
 
@@ -95,9 +102,13 @@ $acl.AddAccessRule($rule)
                       commit_identity={"name": "Migration Bot", "email": "bot@example.com"},
                       size_acceptance={"metric": "rev-list --disk-usage", "threshold": "<= 500 MiB"})
         inputs["target"].update(host="example.ghe.com", repository="octo/new")
-        inputs["branches"].update(base="main", development="26A")
+        inputs["branches"] = {"default": "trunk", "mappings": [
+            {"target": "release/1", "source_ref": "refs/heads/old"}, {"target": "trunk"}, {"target": "next"}]}
+        normalized = subprocess.run(["jq", "-ec", "-f", SCRIPTS / "branch-inputs.jq"],
+                                    input=json.dumps(inputs), text=True, capture_output=True)
+        self.assertEqual(json.loads(normalized.stdout)["mappings"][1]["source_ref"], "refs/heads/trunk")
         legacy = {**inputs, "schema": "clean-cut-migration-inputs/v1",
-                  "branches": {"main": "main", "maintenance": "26A"}}
+                  "branches": {"main": "stable", "maintenance": "integration"}}
         for data in [inputs, legacy, {**inputs, "mode": "production", "rehearsal_evidence_reference": "run-1"}]:
             result = check(data)
             self.assertEqual((result.returncode, result.stdout.strip()), (0, "inputs complete"), result.stderr)
@@ -127,9 +138,12 @@ $acl.AddAccessRule($rule)
             ({**inputs, "target": {**inputs["target"], "host": "GitHub.com", "repository": "Octo/Old"}},
              "target.repository: must not be the source repository"),
             ({**inputs, "signing": {"required": False, "key_reference": "ABC"}}, "signing.key_reference: set signing.required"),
-            ({**legacy, "branches": {"main": "main", "maintenance": "main"}}, "branches.maintenance: must differ"),
-            ({**inputs, "branches": {"base": "dev", "development": "dev/next"}}, "directory prefix"),
-            ({**inputs, "branches": {"base": "-stable", "development": "26A"}}, "branches.base: must not start with -"),
+            ({**legacy, "branches": {"main": "stable", "maintenance": "stable"}}, "branches.maintenance: must differ"),
+            ({**inputs, "branches": {"default": "dev", "mappings": [{"target": "dev"}, {"target": "dev/next"}]}}, "directory prefix"),
+            ({**inputs, "branches": {"default": "-stable", "mappings": [{"target": "-stable"}]}}, "must not start with -"),
+            ({**inputs, "branches": {"default": "stable", "mappings": []}}, "at least one"),
+            ({**inputs, "branches": {"default": "dev", "mappings": [{"target": "a"}]}}, "selected target"),
+            ({**inputs, "branches": {"default": "dev", "mappings": [{"target": "dev"}] * 2}}, "duplicate target"),
             ({**inputs, "operator": "<operator>"}, "operator: replace the placeholder"),
             ({**inputs, "commit_identity": {"name": "Bot <bot>", "email": "bot@example.com"}},
              "commit_identity.name: remove < and >"),
